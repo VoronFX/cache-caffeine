@@ -34,6 +34,7 @@ import {
 
 const PROPS = {
   hasSurvey: false,
+  isCollapsed: false,
   isWorking: false,
   maxRows: 20,
   bodyColumns: 100,
@@ -135,8 +136,8 @@ test('durations, times and the cadence', () => {
       haiku,
     ),
   ).toBeNull()
-  // US requests cost x1.1, unseen by the hook (no inference_geo): a 1h write (0.2510, US 0.2761)
-  // proves 1h either way, a 5m one (0.1610, US 0.1771) proves nothing
+  // US requests cost x1.1, unseen by the hook (no inference_geo): a 1h write (0.2470, US 0.2717)
+  // proves 1h either way, a 5m one (0.1570, US 0.1727) proves nothing
   const sonnet = 'claude-sonnet-5-5'
   const us = {
     input_tokens: 10,
@@ -144,10 +145,19 @@ test('durations, times and the cadence', () => {
     cache_read_input_tokens: 40_000,
     cache_creation_input_tokens: 60_000,
   }
-  expect(ttlFromCost(0.25102, us, sonnet)).toBe(TTL_1H)
-  expect(ttlFromCost(0.276122, us, sonnet)).toBe(TTL_1H)
-  expect(ttlFromCost(0.16102, us, sonnet)).toBeNull()
-  expect(ttlFromCost(0.177122, us, sonnet)).toBeNull()
+  expect(ttlFromCost(0.24702, us, sonnet)).toBe(TTL_1H)
+  expect(ttlFromCost(0.271722, us, sonnet)).toBe(TTL_1H)
+  expect(ttlFromCost(0.15702, us, sonnet)).toBeNull()
+  expect(ttlFromCost(0.172722, us, sonnet)).toBeNull()
+  // Fable 5.2 at $8: a 100k write is $1.60 at 1h, $1.00 at 5m
+  const fable = {
+    input_tokens: 10,
+    output_tokens: 50,
+    cache_read_input_tokens: 20_000,
+    cache_creation_input_tokens: 100_000,
+  }
+  expect(ttlFromCost(1.60608, fable, 'claude-fable-5-2')).toBe(TTL_1H)
+  expect(ttlFromCost(1.00608, fable, 'claude-fable-5-2')).toBeNull()
   // a write small against the read says nothing even at 2x: the x1.1 on the read alone could explain it
   expect(
     ttlFromCost(
@@ -424,7 +434,14 @@ test('the wake: windows and times', () => {
 test('cost: per-model cache read rates and the poke against a rewrite', () => {
   expect(readRate('claude-opus-5-5')).toBe(0.05)
   expect(readRate('claude-fable-5-1')).toBe(0.025)
-  expect(readRate('claude-sonnet-5-5')).toBe(0.1)
+  expect(readRate('claude-fable-5-2')).toBe(0.025)
+  expect(readRate('claude-mythos-5-2')).toBe(0.025)
+  expect(readRate('claude-fable-5')).toBe(0.1)
+  expect(readRate('claude-sonnet-5-5')).toBe(0.05)
+  expect(readRate('claude-sonnet-5')).toBe(0.1)
+  expect(dollars(1_000_000, 'claude-fable-5-2')).toBe('about $8.00')
+  expect(dollars(1_000_000, 'claude-fable-5-1')).toBe('about $10.00')
+  expect(dollars(1_000_000, 'claude-haiku-5-5')).toBe('')
   const poke = {
     input_tokens: 40,
     output_tokens: 10,

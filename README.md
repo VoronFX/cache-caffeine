@@ -21,13 +21,34 @@ Near the usage limit a second row offers the wake:
 
 ## Install
 
-From the Anthropic plugin directory, no marketplace to add:
+Straight from this repo, which always has the newest version. In Claude Code:
 
 ```
-/plugin install cache-caffeine@anthropic-plugin-directory
+/plugin marketplace add lperezmo/cache-caffeine
+/plugin install cache-caffeine@cache-caffeine
 ```
 
-Needs Claude Code 2.1.287 or newer (mods on by default).
+Or from a terminal:
+
+```
+claude plugin marketplace add lperezmo/cache-caffeine
+claude plugin install cache-caffeine@cache-caffeine
+```
+
+Then restart Claude Code (or `/reload-plugins`) and type `/caffeine`. Needs Claude Code 2.1.287 or newer (mods on by default).
+
+To update later:
+
+```
+/plugin marketplace update cache-caffeine
+/plugin update cache-caffeine@cache-caffeine
+```
+
+The copy in the Anthropic plugin directory (`cache-caffeine@anthropic-plugin-directory`) is an older version that no longer gets updates. If you have it, remove it first so the two do not both poke:
+
+```
+/plugin uninstall cache-caffeine@anthropic-plugin-directory
+```
 
 ## Use
 

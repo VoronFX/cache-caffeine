@@ -60,7 +60,7 @@ export function ttlByPlan(limits: readonly Limit[]): number {
 // write reads under 1.8x as is, a 1h write elsewhere under 1.85x with the
 // multiplier off), and large enough that one search moves its rate by less
 // than the tolerance, so a search cannot carry a 5m write to 2x: over 100k
-// tokens on Haiku ($1), 50k on Sonnet 5, 25k on Opus 5.5, 10k on Fable.
+// tokens on Haiku 4.5 ($1), 50k on Sonnet 5, 25k on Opus 5.5, 12.5k on Fable 5.2.
 // Several searches or a subagent's cost can still land on 2x by chance; a cold
 // cache inside the hour with no 2x reading of its own takes it back (register.tsx).
 export function ttlFromCost(delta: number, u: Usage, model: string): number | null {
@@ -172,17 +172,20 @@ export function span(ms: number): string {
 
 // Request cost in input-token equivalents (base input = 1), by the API's
 // ratios: output 5x, cache writes 1.25x (5m) or 2x (1h), cache reads 0.1x,
-// except 0.05x on Opus 5.5 and 0.025x on Fable 5.1 and Mythos 5.1.
+// except 0.05x on Opus 5.5 and Sonnet 5.5, and 0.025x on Fable and Mythos 5.1 and 5.2.
 export function readRate(model: string): number {
-  if (/fable-5-1|mythos-5-1/.test(model)) return 0.025
-  if (/opus-5-5/.test(model)) return 0.05
+  if (/(fable|mythos)-5-[12]/.test(model)) return 0.025
+  if (/(opus|sonnet)-5-5/.test(model)) return 0.05
   return 0.1
 }
 
 export const writeRate = (ttl: number) => (ttl >= TTL_1H ? 2 : 1.25)
 
 // API list input price, $ per million tokens, for the models caffeine knows.
+// Haiku 5.5 is left out: its price steps up past a 100k prompt, so its TTL
+// comes from request timing.
 const PRICES: [RegExp, number][] = [
+  [/(fable|mythos)-5-2/, 8],
   [/fable-5|mythos-5/, 10],
   [/opus-5-5/, 4],
   [/opus-[45]/, 5],
