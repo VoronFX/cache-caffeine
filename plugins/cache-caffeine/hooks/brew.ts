@@ -23,19 +23,102 @@ export function defaultEvery(ttl: number): number {
 // Turns itself off after this long with no turn but pokes.
 export const DEFAULT_IDLE = 8 * hour
 
-// Pokes stop at these usage lines: the window is better spent on work.
-export const LIMIT_LINE = { five_hour: 90, seven_day: 95 } as const
+// Pokes stop at these usage lines: the window is better spent on work. Null
+// turns a window's line off. `/caffeine pause` sets them.
+export type Lines = { five_hour: number | null; seven_day: number | null }
+export const LIMIT_LINE: Lines = { five_hour: 90, seven_day: 95 }
 const LABELS: Record<string, string> = { five_hour: '5h', seven_day: 'weekly' }
 
+export type Over = { label: string; percent: number; resetsAt: number | null }
+
 // The first window over its line, or null.
-export function overLine(limits: readonly Limit[]): { label: string; percent: number } | null {
+export function overLine(limits: readonly Limit[], lines: Lines = LIMIT_LINE): Over | null {
   for (const l of limits) {
-    const line = LIMIT_LINE[l.kind as keyof typeof LIMIT_LINE]
-    if (line !== undefined && l.percentUsed >= line) {
-      return { label: LABELS[l.kind] ?? l.kind, percent: Math.round(l.percentUsed) }
+    const line = lines[l.kind as keyof Lines]
+    if (line !== undefined && line !== null && l.percentUsed >= line) {
+      const resetsAt = l.resetsAt ? Date.parse(l.resetsAt) : Number.NaN
+      return {
+        label: LABELS[l.kind] ?? l.kind,
+        percent: Math.round(l.percentUsed),
+        resetsAt: Number.isNaN(resetsAt) ? null : resetsAt,
+      }
     }
   }
   return null
+}
+
+const WINDOW_WORDS: Record<string, keyof Lines> = {
+  '5h': 'five_hour',
+  session: 'five_hour',
+  five_hour: 'five_hour',
+  week: 'seven_day',
+  weekly: 'seven_day',
+  '7d': 'seven_day',
+  seven_day: 'seven_day',
+}
+
+// `/caffeine pause` arguments over the current lines: `off`, `default`, or
+// window/value pairs such as `5h 97 week off`. The new lines, or an error.
+export function parseLines(text: string, current: Lines): Lines | string {
+  const words = text.trim().toLowerCase().split(/\s+/).filter(Boolean)
+  if (words.length === 1 && (words[0] === 'off' || words[0] === 'never')) return { five_hour: null, seven_day: null }
+  if (words.length === 1 && (words[0] === 'default' || words[0] === 'reset')) return { ...LIMIT_LINE }
+  if (words.length === 0 || words.length % 2 !== 0) return 'Give a window and a percentage: 5h 97, week 99, 5h off.'
+  const next = { ...current }
+  for (let i = 0; i < words.length; i += 2) {
+    const kind = WINDOW_WORDS[words[i]!]
+    if (!kind) return `Not a window I know: ${words[i]}. Use 5h or week.`
+    const value = words[i + 1]!
+    if (value === 'off' || value === 'never') {
+      next[kind] = null
+      continue
+    }
+    const n = Number(value.replace(/%$/, ''))
+    if (!Number.isFinite(n) || n <= 0 || n > 100) return `Not a percentage from 1 to 100: ${value}.`
+    next[kind] = n
+  }
+  return next
+}
+
+export function describeLines(lines: Lines): string {
+  const one = (kind: keyof Lines) => `${LABELS[kind]} ${lines[kind] === null ? 'off' : `${lines[kind]}%`}`
+  return `${one('five_hour')}, ${one('seven_day')}`
+}
+
+// The figures Claude Code reports are only as new as the session's last
+// request: an idle session keeps a window's figure past its reset. A window
+// whose reset has passed is empty until a new figure says otherwise.
+export function expireLimits(limits: readonly Limit[], now: number): Limit[] {
+  return limits.map((l) =>
+    l.resetsAt !== undefined && Date.parse(l.resetsAt) <= now ? { kind: l.kind, percentUsed: 0 } : l,
+  )
+}
+
+// Two windows of a kind 5h or more apart never share a reset; one window's
+// reset can drift by seconds between readings.
+const SAME_RESET = 30 * minute
+const sameReset = (a: string | undefined, b: string | undefined) =>
+  a !== undefined && b !== undefined && Math.abs(Date.parse(a) - Date.parse(b)) < SAME_RESET
+
+// The session's own figures, brought up to date by another reading of the same
+// plan (usage-bars shares one across sessions and polls it while all are idle).
+// Only the 5h and weekly windows, the ones caffeine pauses and plans the TTL by.
+// Within a window the higher figure stands; a later window replaces an earlier.
+export function mergeLimits(own: readonly Limit[], other: readonly Limit[]): Limit[] {
+  const merged = [...own]
+  for (const o of other) {
+    if (o.kind !== 'five_hour' && o.kind !== 'seven_day') continue
+    const i = merged.findIndex((l) => l.kind === o.kind)
+    const mine = merged[i]
+    if (!mine) {
+      merged.push(o)
+    } else if (sameReset(mine.resetsAt, o.resetsAt)) {
+      if (o.percentUsed > mine.percentUsed) merged[i] = o
+    } else if (o.resetsAt !== undefined && (mine.resetsAt === undefined || Date.parse(o.resetsAt) > Date.parse(mine.resetsAt))) {
+      merged[i] = o
+    }
+  }
+  return merged
 }
 
 // Claude Code's automatic choice: 1h on a subscription under its limits (only

@@ -1,18 +1,23 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Brew } from '../types'
+import type { Brew, View } from '../types'
 import {
   clock,
   DEFAULT_IDLE,
   DEFAULT_MESSAGE,
   defaultEvery,
+  describeLines,
   dollars,
   equivalents,
+  expireLimits,
+  LIMIT_LINE,
+  mergeLimits,
   nextPokeAt,
   overLine,
   parseClock,
   parseDuration,
+  parseLines,
   pokeGuess,
   pokeWasCold,
   readTiming,
@@ -26,7 +31,7 @@ import {
   warmth,
   writeRate,
 } from './brew'
-import type { Limit, Usage, Warmth } from './brew'
+import type { Limit, Lines, Usage, Warmth } from './brew'
 import { blocking, DEFAULT_TIMER_WAKE, DEFAULT_WAKE, isNear, MARK, parseWake, wakeAfter } from './wake'
 import type { Block } from './wake'
 
@@ -39,6 +44,33 @@ const brew = atom({ plugin: 'cache-caffeine', key: 'brew' } as const, {
   isAutoDeclined: false,
   isForever: false,
 })
+
+const OFF_VIEW: View = {
+  status: 'off',
+  until: 0,
+  pokeAt: 0,
+  warmUntil: 0,
+  paused: '',
+  resumesAt: 0,
+  pokes: 0,
+  wakeAt: 0,
+}
+const view = atom({ plugin: 'cache-caffeine', key: 'view' } as const, OFF_VIEW)
+
+// The host's atom dies with the process; the store outlives it. Each session's
+// Brew is kept there under its id, and dropped a week after it last changed.
+const SESSIONS_KEY = 'sessions'
+const SESSIONS_KEPT = 7 * 24 * 60 * 60_000
+type KeptBrew = { brew: Brew; at: number }
+
+// usage-bars' shared reading of the plan's windows: newer than the session's
+// own while it sits idle. Not a dependency, so its shape is checked here.
+const USAGE_BARS_READING = { plugin: 'usage-bars', key: 'reading' }
+const isLimit = (l: unknown): l is Limit =>
+  typeof l === 'object' &&
+  l !== null &&
+  typeof (l as Limit).kind === 'string' &&
+  typeof (l as Limit).percentUsed === 'number'
 
 // A booked wake: when it fires, and what it waits out.
 type Armed = { at: number; label: string; text: string }
@@ -77,6 +109,9 @@ type Caffeine = Brew & {
   // the running poke was a first request (after a compaction or on another model),
   // so its write says nothing about the pokes before it
   isPokeExempt: boolean
+  // the Brew came back from the store in a new process: its first request may
+  // write the cache under a changed prefix, which says nothing about the pokes
+  isRestored: boolean
   // the last time a request found the cache cold, and the gap before it
   coldAt: number
   coldGap: number
@@ -87,6 +122,10 @@ type Caffeine = Brew & {
   idle: number
   // turn on by itself once the context passes this many tokens; 0 is never
   autoAt: number
+  // the usage lines pokes pause at
+  lines: Lines
+  // the View last written, as JSON
+  published: string
   // the band's message field is open
   isEditing: boolean
   // the steam's shimmer
@@ -142,6 +181,15 @@ async function load($: EngineInterface, c: Caffeine): Promise<void> {
   c.idle = (await setting($, 'idle', DEFAULT_IDLE)) || DEFAULT_IDLE
   c.ttl = (await setting($, 'ttl', null)) as number | null
   c.autoAt = await setting($, 'autoAt', 0)
+  c.lines = linesOf(await setting($, 'pauseAt', null))
+}
+
+const isLine = (v: unknown): v is number | null => v === null || (typeof v === 'number' && v > 0 && v <= 100)
+function linesOf(stored: unknown): Lines {
+  const s = stored as Partial<Lines> | null
+  return s && isLine(s.five_hour) && isLine(s.seven_day)
+    ? { five_hour: s.five_hour, seven_day: s.seven_day }
+    : { ...LIMIT_LINE }
 }
 
 async function keep($: EngineInterface, c: Caffeine): Promise<void> {
@@ -154,6 +202,55 @@ async function keep($: EngineInterface, c: Caffeine): Promise<void> {
     isForever: c.isForever,
   }
   await update($, brew, () => kept).catch(() => undefined)
+  const id = await sessionKey($)
+  if (!id) return
+  try {
+    const now = await $.clock.now()
+    const others = Object.entries(keptSessions(await $.store.get(SESSIONS_KEY))).filter(
+      ([key, k]) => key !== id && now - k.at < SESSIONS_KEPT,
+    )
+    await $.store.set(SESSIONS_KEY, { ...Object.fromEntries(others), [id]: { brew: kept, at: now } })
+  } catch {
+    // the host's atom still has it for this process
+  }
+}
+
+const isKeptBrew = (v: unknown): v is KeptBrew =>
+  typeof v === 'object' &&
+  v !== null &&
+  typeof (v as KeptBrew).at === 'number' &&
+  typeof (v as KeptBrew).brew === 'object' &&
+  typeof (v as KeptBrew).brew?.isOn === 'boolean'
+
+function keptSessions(stored: unknown): Record<string, KeptBrew> {
+  if (typeof stored !== 'object' || stored === null) return {}
+  return Object.fromEntries(Object.entries(stored).filter((entry): entry is [string, KeptBrew] => isKeptBrew(entry[1])))
+}
+
+// The session's Brew: the store's copy when there is one (it outlives the
+// process and is written with every change), else the host's atom (a reload
+// in this process). `isNewProcess` when only the store had it.
+async function restore($: EngineInterface): Promise<{ brew: Brew; isNewProcess: boolean } | null> {
+  const id = await sessionKey($)
+  const stored = id ? keptSessions(await $.store.get(SESSIONS_KEY).catch(() => undefined))[id] : undefined
+  const held = await $.state.get({ plugin: 'cache-caffeine', key: 'brew' }).catch(() => null)
+  if (stored) {
+    return { brew: { ...stored.brew }, isNewProcess: !held || held.version === 0 }
+  }
+  return held && held.value ? { brew: held.value, isNewProcess: false } : null
+}
+
+// The session's own figures, with usage-bars' shared reading merged in when it
+// is installed, and any window whose reset has passed emptied.
+async function refreshLimits($: EngineInterface, c: Caffeine, now: number): Promise<void> {
+  let other: Limit[] = []
+  try {
+    const { value } = (await $.state.get(USAGE_BARS_READING as never)) as { value?: { limits?: unknown } }
+    if (value && Array.isArray(value.limits)) other = value.limits.filter(isLimit)
+  } catch {
+    // usage-bars not installed: the session's own figures alone
+  }
+  c.limits = expireLimits(mergeLimits(c.limits, other), now)
 }
 
 // How long caffeine stays on: to a set time, or until turned off.
@@ -175,22 +272,56 @@ function describe(c: Caffeine, now: number): { text: string; color?: string; isD
     .filter(Boolean)
     .map((t) => ` · ${t}`)
     .join('')
-  const over = overLine(c.limits)
+  const v = viewOf(c, now)
+  switch (v.status) {
+    case 'paused': {
+      const resumes = v.resumesAt ? ` until the reset at ${clock(v.resumesAt, now)}` : ''
+      return { text: `caffeine paused · ${v.paused}${resumes}${tail}`, color: 'yellow' }
+    }
+    case 'waiting': {
+      const why = c.heldBy ? `waits for your next message after the ${c.heldBy}` : 'waits for the first reply'
+      return { text: `caffeine on · ${why}${tail}`, color: 'green' }
+    }
+    case 'warm':
+      return { text: `caffeine on · cache warm${tail}`, color: 'green' }
+    case 'cold':
+      return { text: `caffeine on · cache went cold, waits for your next turn${tail}`, color: 'yellow' }
+    default:
+      return {
+        text: `caffeine on · poke at ${clock(v.pokeAt, now)} (in ${span(v.pokeAt - now)})${tail}`,
+        color: 'green',
+      }
+  }
+}
+
+function viewOf(c: Caffeine, now: number): View {
+  if (!c.isOn) return { ...OFF_VIEW, pokes: c.pokes, wakeAt: c.armed?.at ?? 0 }
+  const base: View = {
+    ...OFF_VIEW,
+    until: c.until,
+    warmUntil: c.lastAt ? c.lastAt + ttlOf(c) : 0,
+    pokes: c.pokes,
+    wakeAt: c.armed?.at ?? 0,
+  }
+  const over = overLine(c.limits, c.lines)
   if (over) {
-    return { text: `caffeine paused · ${over.label} limit ${over.percent}%${tail}`, color: 'yellow' }
+    return { ...base, status: 'paused', paused: `${over.label} limit ${over.percent}%`, resumesAt: over.resetsAt ?? 0 }
   }
-  if (c.lastAt === 0) {
-    const why = c.heldBy ? `waits for your next message after the ${c.heldBy}` : 'waits for the first reply'
-    return { text: `caffeine on · ${why}${tail}`, color: 'green' }
-  }
-  if (c.isBusy || c.poke !== 'none') {
-    return { text: `caffeine on · cache warm${tail}`, color: 'green' }
-  }
-  if (now - c.lastAt >= ttlOf(c)) {
-    return { text: `caffeine on · cache went cold, waits for your next turn${tail}`, color: 'yellow' }
-  }
-  const at = nextPokeAt(c.lastAt, everyOf(c))!
-  return { text: `caffeine on · poke at ${clock(at, now)} (in ${span(at - now)})${tail}`, color: 'green' }
+  if (c.lastAt === 0) return { ...base, status: 'waiting' }
+  if (c.isBusy || c.poke !== 'none') return { ...base, status: 'warm' }
+  if (now - c.lastAt >= ttlOf(c)) return { ...base, status: 'cold' }
+  return { ...base, status: 'poke', pokeAt: nextPokeAt(c.lastAt, everyOf(c))! }
+}
+
+// Written only when it changes, since each write redraws the mods that read it.
+// True when it changed.
+async function publish($: EngineInterface, c: Caffeine, now: number): Promise<boolean> {
+  const v = viewOf(c, now)
+  const text = JSON.stringify(v)
+  if (text === c.published) return false
+  c.published = text
+  await update($, view, () => v).catch(() => undefined)
+  return true
 }
 
 async function costNow($: EngineInterface): Promise<number | null> {
@@ -207,13 +338,14 @@ function cup(c: Caffeine, now: number): Warmth | null {
 }
 
 async function refresh($: EngineInterface, c: Caffeine): Promise<void> {
+  const now = await $.clock.now()
   if (c.isBanded || !c.isOn) {
     $.ui.status(undefined)
   } else {
-    const now = await $.clock.now()
     const w = cup(c, now)
     $.ui.status(`${w ? `${w.degrees}°F ` : ''}${describe(c, now).text}`)
   }
+  await publish($, c, now)
   $.ui.invalidate('ui.render')
 }
 
@@ -242,6 +374,8 @@ function poke($: EngineInterface, c: Caffeine, now: number): void {
 
 async function tick($: EngineInterface, c: Caffeine): Promise<void> {
   const now = await $.clock.now()
+  await refreshLimits($, c, now)
+  if (await publish($, c, now)) $.ui.invalidate('ui.render')
   if (c.armed && now >= c.armed.at) {
     await fire($, c, c.armed)
   }
@@ -265,7 +399,7 @@ async function tick($: EngineInterface, c: Caffeine): Promise<void> {
     return
   }
   // a poke into a cold cache would only write it again
-  if (c.isBusy || c.lastAt === 0 || overLine(c.limits) || now - c.lastAt >= ttlOf(c)) {
+  if (c.isBusy || c.lastAt === 0 || overLine(c.limits, c.lines) || now - c.lastAt >= ttlOf(c)) {
     return
   }
   const due = nextPokeAt(c.lastAt, everyOf(c))
@@ -503,6 +637,7 @@ const help = [
   '/caffeine ttl 1h|5m    pin the cache TTL (auto: back to detecting it)',
   '/caffeine forever      on with no end this time, once confirmed (also: idle off); off restores the idle stop',
   '/caffeine idle 8h      turn off after this long without a turn of your own',
+  '/caffeine pause 5h 97 week 99   pause pokes at these usage lines (5h off, pause off, pause default; alone: show)',
   '/caffeine band on|off  the row above the prompt; off moves it to the status line',
   '/caffeine wake         wake Claude just after the usage limit resets',
   '/caffeine 1 min        wake Claude at a time: in 20 minutes, 2 hours, 14:30, 3pm (also: wake 1 min); wake off cancels',
@@ -544,6 +679,7 @@ export const register: Register = (on) => {
     timedTtl: null,
     heldBy: '',
     isPokeExempt: false,
+    isRestored: false,
     coldAt: 0,
     coldGap: 0,
     message: DEFAULT_MESSAGE,
@@ -551,6 +687,8 @@ export const register: Register = (on) => {
     isBanded: true,
     idle: DEFAULT_IDLE,
     autoAt: 0,
+    lines: { ...LIMIT_LINE },
+    published: '',
     isEditing: false,
     frame: 0,
     bandId: '',
@@ -564,20 +702,25 @@ export const register: Register = (on) => {
     await $.command.register({
       name: 'caffeine',
       description: 'Keep the prompt cache warm while you step away, and wake Claude when the usage limit resets',
-      argumentHint: '[on|off|status|warm|until|wake|ttl|every|idle|auto|cost|poke|message|band|forever|help]',
+      argumentHint: '[on|off|status|warm|until|wake|ttl|every|idle|pause|auto|cost|poke|message|band|forever|help]',
     })
     const started = await next(e)
     await load($, c)
-    try {
-      Object.assign(c, await read($, brew))
-    } catch {
-      // a fresh session: off
-    }
+    const restored = await restore($).catch(() => null)
+    if (restored) Object.assign(c, restored.brew)
     try {
       const usage = await $.session.usage()
       c.limits = [...usage.rateLimits]
     } catch {
       // the first reply brings them
+    }
+    await refreshLimits($, c, await $.clock.now())
+    if (restored?.isNewProcess) {
+      c.isRestored = true
+      await keep($, c)
+      if (c.isOn) {
+        $.clock.after(100, () => void $.clock.now().then((now) => tell($, `back on after a restart: ${describe(c, now).text.replace(/^caffeine /, '')}.`)))
+      }
     }
     $.clock.after(50, () => void adopt($, c))
     $.clock.every(5_000, () => void tick($, c))
@@ -642,7 +785,8 @@ export const register: Register = (on) => {
     const believed = ttlOf(c)
     // a first request (lastAt is 0 after a compaction or /clear) or another model
     // writes the cache whatever the TTL
-    const isExempt = c.lastAt === 0 || (c.model !== '' && c.model !== e.model)
+    const isExempt = c.lastAt === 0 || c.isRestored || (c.model !== '' && c.model !== e.model)
+    c.isRestored = false
     if (isExempt && c.poke === 'running') c.isPokeExempt = true
     c.model = e.model
     c.lastAt = at
@@ -816,6 +960,15 @@ export const register: Register = (on) => {
       }
       case 'cost':
         return { text: costLines(c).join('\n') }
+      case 'pause': {
+        if (!value) return { text: `Pokes pause at: ${describeLines(c.lines)}.` }
+        const lines = parseLines(value, c.lines)
+        if (typeof lines === 'string') return { text: lines }
+        c.lines = lines
+        await $.store.set('pauseAt', lines)
+        await refresh($, c)
+        return { text: `Pokes pause at: ${describeLines(lines)}.` }
+      }
       case 'every': {
         if (!value || value === 'auto') {
           c.every = null
@@ -876,6 +1029,7 @@ export const register: Register = (on) => {
           describe(c, now).text,
           `Cache TTL ${ttlLabel(ttlOf(c))} (${ttlSource(c)}) · poke ${span(everyOf(c))} after the last request${c.every === null ? ' (auto)' : ''}`,
           `${c.isForever ? 'No idle stop this time: on until you turn it off' : `Off by itself after ${span(c.idle)} idle`} · auto ${c.autoAt ? `past ${sized(c.autoAt)}` : 'off'} · band ${c.isBanded ? 'on' : 'off'}`,
+          `Pauses at: ${describeLines(c.lines)}`,
           c.lastWarm === null ? '' : `The last poke found the cache ${c.lastWarm ? 'warm' : 'cold'}.`,
           c.coldAt ? `The cache last went cold before ${clock(c.coldAt, now)}, after ${span(c.coldGap)} idle.` : '',
           `The poke says: ${c.message}`,

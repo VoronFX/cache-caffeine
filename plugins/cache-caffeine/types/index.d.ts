@@ -1,7 +1,9 @@
 // Session state a reload of the mod finds again: on or off, when it wears off
 // (0 for never), the last main-thread request, the last non-poke turn, whether
 // the person turned off what auto turned on, and whether this run has no idle
-// stop (`/caffeine forever`, cleared when caffeine turns off).
+// stop (`/caffeine forever`, cleared when caffeine turns off). Also kept in the
+// store under the session id, so a new process (a window reload, a restart,
+// `--resume`) finds it too.
 export type Brew = {
   isOn: boolean
   until: number
@@ -11,8 +13,25 @@ export type Brew = {
   isForever: boolean
 }
 
+// What caffeine is doing, for other mods to show (usage-bars draws it where
+// caffeine's own band is not drawn, as in VS Code). Times are epoch ms, 0 when
+// none. `off`; `waiting` for the first request, or the next one after a
+// compaction or /clear; `warm` while a turn or a poke runs; `poke` with the
+// next poke at `pokeAt`; `paused` by a usage line (`paused` says which, with
+// `resumesAt` its reset); `cold` once the cache has expired.
+export type View = {
+  status: 'off' | 'waiting' | 'warm' | 'poke' | 'paused' | 'cold'
+  until: number
+  pokeAt: number
+  warmUntil: number
+  paused: string
+  resumesAt: number
+  pokes: number
+  wakeAt: number
+}
+
 declare module 'claude-code' {
   interface PluginState {
-    'cache-caffeine': { brew: Brew }
+    'cache-caffeine': { brew: Brew; view: View }
   }
 }

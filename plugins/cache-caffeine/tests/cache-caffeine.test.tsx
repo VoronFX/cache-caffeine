@@ -12,7 +12,7 @@ import {
   parseWhen,
   wakeAfter,
 } from '../hooks/wake'
-import { pokeWasCold, readTiming, warmth } from '../hooks/brew'
+import { describeLines, expireLimits, LIMIT_LINE, mergeLimits, parseLines, pokeWasCold, readTiming, warmth } from '../hooks/brew'
 import {
   clock,
   defaultEvery,
@@ -172,7 +172,7 @@ test('durations, times and the cadence', () => {
   expect(wasWarm({ cache_read_input_tokens: 0, cache_creation_input_tokens: 90_000 })).toBe(false)
   expect(wasWarm(undefined)).toBeNull()
   expect(overLine([{ kind: 'five_hour', percentUsed: 89 }])).toBeNull()
-  expect(overLine([{ kind: 'five_hour', percentUsed: 91.4 }])).toEqual({ label: '5h', percent: 91 })
+  expect(overLine([{ kind: 'five_hour', percentUsed: 91.4 }])).toEqual({ label: '5h', percent: 91, resetsAt: null })
   expect(overLine([{ kind: 'seven_day', percentUsed: 95 }])?.label).toBe('weekly')
 })
 
@@ -181,6 +181,8 @@ let stepResult: object | null = null
 // Claude Code's running cost estimate, if a test sets one; each request adds `stepCost`
 let sessionCost: number | undefined
 let stepCost = 0
+// the lines caffeine wrote to the transcript
+let logged: string[] = []
 
 // The engine beneath caffeine: the UI ops, the prompts it submits, the turns.
 function world(on: On, submitted: string[], crons: { cron: string; prompt: string }[] = [], pushed: string[] = []) {
@@ -200,7 +202,11 @@ function world(on: On, submitted: string[], crons: { cron: string; prompt: strin
     return { deny: 'unexpected' }
   })
   on('ui.toast', () => ({ value: undefined }))
-  on('ui.log', () => ({ value: undefined }))
+  logged = []
+  on('ui.log', ($, e) => {
+    logged.push(JSON.stringify(e))
+    return { value: undefined }
+  })
   on('ui.invalidate', () => ({ value: undefined }))
   on('ui.status', () => ({ value: undefined }))
   on('ui.focus', () => ({}))
@@ -935,4 +941,189 @@ test('the band draws the cup: --F before a reply, then the temperature, cooling'
   expect(drawn).toContain('70°F')
   expect(drawn).not.toContain('≋')
   await ui.unmount()
+})
+
+test('the pause lines: set per window, off, back to the default; a passed reset empties a window', () => {
+  const five = (percentUsed: number, resetsAt?: number) => ({
+    kind: 'five_hour',
+    percentUsed,
+    ...(resetsAt ? { resetsAt: new Date(resetsAt).toISOString() } : {}),
+  })
+  expect(overLine([five(93)], { five_hour: 95, seven_day: 95 })).toBeNull()
+  expect(overLine([five(96)], { five_hour: 95, seven_day: 95 })?.percent).toBe(96)
+  expect(overLine([five(100)], { five_hour: null, seven_day: 95 })).toBeNull()
+  expect(overLine([five(93, at(14, 0))])?.resetsAt).toBe(at(14, 0))
+
+  expect(parseLines('off', LIMIT_LINE)).toEqual({ five_hour: null, seven_day: null })
+  expect(parseLines('default', { five_hour: null, seven_day: 50 })).toEqual(LIMIT_LINE)
+  expect(parseLines('5h 97', LIMIT_LINE)).toEqual({ five_hour: 97, seven_day: 95 })
+  expect(parseLines('5h off week 99%', LIMIT_LINE)).toEqual({ five_hour: null, seven_day: 99 })
+  expect(parseLines('5h', LIMIT_LINE)).toContain('Give a window')
+  expect(parseLines('month 90', LIMIT_LINE)).toContain('Not a window')
+  expect(parseLines('5h 120', LIMIT_LINE)).toContain('Not a percentage')
+  expect(describeLines({ five_hour: null, seven_day: 99 })).toBe('5h off, weekly 99%')
+
+  // a figure from before the reset reads as an empty window after it
+  expect(expireLimits([five(93, at(14, 0))], at(13, 59))[0]?.percentUsed).toBe(93)
+  expect(expireLimits([five(93, at(14, 0))], at(14, 0))).toEqual([{ kind: 'five_hour', percentUsed: 0 }])
+})
+
+test('another reading of the plan: the higher figure within a window, the later window over an earlier', () => {
+  const five = (percentUsed: number, resetsAt: number) => ({
+    kind: 'five_hour',
+    percentUsed,
+    resetsAt: new Date(resetsAt).toISOString(),
+  })
+  const week = { kind: 'seven_day', percentUsed: 40, resetsAt: new Date(at(9, 0, 8)).toISOString() }
+  // within the window, a few seconds of drift in the reset
+  expect(mergeLimits([five(60, at(14, 0))], [five(75, at(14, 0) + 20_000)])[0]?.percentUsed).toBe(75)
+  expect(mergeLimits([five(80, at(14, 0))], [five(75, at(14, 0))])[0]?.percentUsed).toBe(80)
+  // the next window replaces the old one, lower as it is
+  expect(mergeLimits([five(93, at(14, 0))], [five(5, at(19, 0))])[0]?.percentUsed).toBe(5)
+  expect(mergeLimits([five(5, at(19, 0))], [five(93, at(14, 0))])[0]?.percentUsed).toBe(5)
+  // windows the session has not seen join; other kinds stay out
+  const merged = mergeLimits([], [week, { kind: 'seven_day_overage_included', percentUsed: 100 }])
+  expect(merged).toEqual([week])
+})
+
+test('the pause clears at the reset while the session sits idle; /caffeine pause moves or drops the line', async ($, on) => {
+  const time = mock.clock(on, { now: at(9, 0) })
+  mock.store(on, { ttl: TTL_1H })
+  const submitted: string[] = []
+  world(on, submitted)
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+
+  await run($, 'on')
+  await turn($, 't1', 'work')
+  // the last figure the session sees: 93%, the window resetting at 9:30
+  await $.session.measure({
+    changed: ['rateLimits'],
+    context: { tokens: 1000, max: 200000, percent: 0.5 },
+    rateLimits: [{ kind: 'five_hour', percentUsed: 93, resetsAt: new Date(at(9, 30)).toISOString() }],
+  } as never)
+  await time.advance(10_000)
+  expect((await run($, 'status')).text).toContain('caffeine paused · 5h limit 93% until the reset at 09:30')
+  expect((await run($, 'status')).text).toContain('Pauses at: 5h 90%, weekly 95%')
+
+  // no request comes, yet the reset passes: the poke goes out on time at 9:48
+  await time.advance(48 * MIN)
+  expect(submitted).toEqual(['poke, just say okay'])
+  await turn($, 't2', 'poke, just say okay')
+
+  // a new window at 96%: paused again, until the line moves past it
+  await $.session.measure({
+    changed: ['rateLimits'],
+    context: { tokens: 1000, max: 200000, percent: 0.5 },
+    rateLimits: [{ kind: 'five_hour', percentUsed: 96, resetsAt: new Date(at(14, 0)).toISOString() }],
+  } as never)
+  await time.advance(48 * MIN + 5_000)
+  expect(submitted.length).toBe(1)
+  expect((await run($, 'pause 5h 98')).text).toBe('Pokes pause at: 5h 98%, weekly 95%.')
+  await time.advance(10_000)
+  expect(submitted.length).toBe(2)
+  await turn($, 't3', 'poke, just say okay')
+
+  expect((await run($, 'pause 5h off')).text).toBe('Pokes pause at: 5h off, weekly 95%.')
+  expect((await run($, 'pause off')).text).toBe('Pokes pause at: 5h off, weekly off.')
+  expect((await run($, 'pause')).text).toBe('Pokes pause at: 5h off, weekly off.')
+  expect((await run($, 'pause default')).text).toBe('Pokes pause at: 5h 90%, weekly 95%.')
+  expect((await run($, 'pause 5h lots')).text).toContain('Not a percentage')
+})
+
+test('the pause lines are kept between sessions', async ($, on) => {
+  mock.clock(on, { now: at(9, 0) })
+  mock.store(on, { pauseAt: { five_hour: 99, seven_day: null } })
+  world(on, [])
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  expect((await run($, 'pause')).text).toBe('Pokes pause at: 5h 99%, weekly off.')
+})
+
+test('the shared usage-bars reading pauses an idle session that another one pushed over the line', async ($, on) => {
+  const time = mock.clock(on, { now: at(9, 0) })
+  mock.store(on, { ttl: TTL_1H })
+  const submitted: string[] = []
+  world(on, submitted)
+  let shared: object | undefined
+  on('state.get', ($, e, next) =>
+    (e as { plugin: string }).plugin === 'usage-bars' ?({ value: { value: shared, version: shared ? 1 : 0 } } as never) : next(e),
+  )
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  await run($, 'on')
+  await turn($, 't1', 'work')
+  shared = {
+    at: at(9, 10),
+    limits: [{ kind: 'five_hour', percentUsed: 97, resetsAt: new Date(at(12, 0)).toISOString() }],
+  }
+  await time.advance(48 * MIN + 5_000)
+  expect(submitted).toEqual([])
+  expect((await run($, 'status')).text).toContain('paused · 5h limit 97%')
+})
+
+test('a new process finds the session on again, pokes on time, and its first write is no cold poke', async ($, on) => {
+  const time = mock.clock(on, { now: at(9, 30) })
+  on('session.id', () => ({ value: 'S1' }) as never)
+  const kept = { isOn: true, until: 0, lastAt: at(9, 0), activeAt: at(9, 0), isAutoDeclined: false, isForever: false }
+  mock.store(on, { ttl: TTL_1H, sessions: { S1: { brew: kept, at: at(9, 0) } } })
+  const submitted: string[] = []
+  world(on, submitted)
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  await time.advance(200)
+  expect(logged.join('\n')).toContain('back on after a restart')
+  expect((await run($, 'status')).text).toContain('caffeine on · poke at 09:48')
+
+  await time.advance(18 * MIN + 5_000)
+  expect(submitted).toEqual(['poke, just say okay'])
+  // the restart changed the prompt's prefix: the poke writes the cache again
+  const rewrite = {
+    input_tokens: 10,
+    output_tokens: 3,
+    cache_read_input_tokens: 0,
+    cache_creation_input_tokens: 90_000,
+    model: 'claude-opus-5-5',
+  }
+  await turn($, 't1', 'poke, just say okay', rewrite, rewrite)
+  expect((await run($, 'status')).text).toContain('caffeine on')
+})
+
+test('a session the store does not know starts off', async ($, on) => {
+  mock.clock(on, { now: at(9, 0) })
+  on('session.id', () => ({ value: 'S9' }) as never)
+  mock.store(on, {
+    sessions: {
+      S1: {
+        brew: { isOn: true, until: 0, lastAt: at(8, 50), activeAt: at(8, 50), isAutoDeclined: false, isForever: false },
+        at: at(8, 50),
+      },
+    },
+  })
+  world(on, [])
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  expect((await run($, 'status')).text).toContain('caffeine off')
+})
+
+test('it publishes what it is doing for other mods to draw', async ($, on) => {
+  const time = mock.clock(on, { now: at(9, 0) })
+  mock.store(on, { ttl: TTL_1H })
+  world(on, [])
+  const views: Record<string, unknown>[] = []
+  on('state.set', ($, e, next) => {
+    if (e.key === 'view') views.push(e.value as Record<string, unknown>)
+    return next(e)
+  })
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  const viewNow = async () => views.at(-1)
+  expect((await viewNow())?.status).toBe('off')
+  await run($, 'warm 2h')
+  expect((await viewNow())?.status).toBe('waiting')
+  expect((await viewNow())?.until).toBe(at(11, 0))
+  await turn($, 't1', 'work')
+  await time.advance(10_000)
+  expect(await viewNow()).toMatchObject({ status: 'poke', pokeAt: at(9, 48), warmUntil: at(10, 0) })
+  await $.session.measure({
+    changed: ['rateLimits'],
+    context: { tokens: 1000, max: 200000, percent: 0.5 },
+    rateLimits: [{ kind: 'five_hour', percentUsed: 92, resetsAt: new Date(at(12, 0)).toISOString() }],
+  } as never)
+  await time.advance(10_000)
+  expect(await viewNow()).toMatchObject({ status: 'paused', paused: '5h limit 92%', resumesAt: at(12, 0) })
 })

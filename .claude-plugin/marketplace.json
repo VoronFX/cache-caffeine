@@ -1,12 +1,12 @@
 {
   "$schema": "https://json.schemastore.org/claude-code-marketplace.json",
-  "name": "cache-caffeine",
+  "name": "voronfx-caffeine",
   "owner": {
-    "name": "Luis Perez Morales",
-    "url": "https://github.com/lperezmo"
+    "name": "Igor Voronin",
+    "url": "https://github.com/VoronFX"
   },
   "metadata": {
-    "description": "cache-caffeine: a Claude Code mod that keeps the prompt cache warm while you step away, and wakes Claude when the usage limit resets."
+    "description": "cache-caffeine (VoronFX fork): a Claude Code mod that keeps the prompt cache warm while you step away, and wakes Claude when the usage limit resets."
   },
   "plugins": [
     {

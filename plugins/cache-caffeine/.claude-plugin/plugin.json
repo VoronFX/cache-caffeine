@@ -1,17 +1,17 @@
 {
   "name": "cache-caffeine",
-  "version": "0.12.8",
-  "description": "Keeps the prompt cache warm while you step away: a short poke before the cache expires, so the next turn reads the cache instead of writing it again. A row above the prompt turns it on and off and edits the message. Near the usage limit it books Claude a wake right after the reset.",
+  "version": "0.13.0",
+  "description": "Keeps the prompt cache warm while you step away: a short poke before the cache expires, so the next turn reads the cache instead of writing it again. A row above the prompt turns it on and off and edits the message. Near the usage limit it books Claude a wake right after the reset. VoronFX fork: stays on across restarts, pause lines you set that end at the reset, and works with usage-bars.",
   "author": {
     "name": "Luis Perez Morales",
     "url": "https://github.com/lperezmo"
   },
-  "homepage": "https://github.com/lperezmo/cache-caffeine",
-  "repository": "https://github.com/lperezmo/cache-caffeine",
-  "documentationUrl": "https://github.com/lperezmo/cache-caffeine#readme",
-  "supportUrl": "https://github.com/lperezmo/cache-caffeine/issues",
-  "privacyPolicyUrl": "https://github.com/lperezmo/cache-caffeine/blob/main/PRIVACY.md",
-  "termsOfServiceUrl": "https://github.com/lperezmo/cache-caffeine/blob/main/LICENSE",
+  "homepage": "https://github.com/VoronFX/cache-caffeine",
+  "repository": "https://github.com/VoronFX/cache-caffeine",
+  "documentationUrl": "https://github.com/VoronFX/cache-caffeine#readme",
+  "supportUrl": "https://github.com/VoronFX/cache-caffeine/issues",
+  "privacyPolicyUrl": "https://github.com/VoronFX/cache-caffeine/blob/main/PRIVACY.md",
+  "termsOfServiceUrl": "https://github.com/VoronFX/cache-caffeine/blob/main/LICENSE",
   "license": "MIT",
   "keywords": ["prompt cache", "cache", "keep warm", "idle", "usage limit", "wake", "mod"],
   "types": "./types/index.d.ts"

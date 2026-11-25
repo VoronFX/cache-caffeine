@@ -1,8 +1,15 @@
 <p align="center"><img src="images/caffeine.png" width="128" alt="cache-caffeine"></p>
 
-# cache-caffeine
+# cache-caffeine (VoronFX fork)
 
 A Claude Code mod that keeps the prompt cache warm while you step away, and wakes Claude up when the usage limit resets.
+
+This is a fork of [lperezmo/cache-caffeine](https://github.com/lperezmo/cache-caffeine) 0.12.8. It changes the following:
+
+- **It stays on across restarts.** The on/off state, its end time and the last request time are kept in caffeine's store under the session id. A VS Code window reload, an extension or CLI update, a sign-out or `--resume` used to bring it back off with no notice. Now it comes back on, says so in the transcript, and pokes on schedule if the cache is still warm. The first request after a restart may write the cache again under a changed prompt prefix, so it never counts as a cold poke.
+- **A pause ends at the reset.** The session only learns its usage figures from its own requests, so an idle session kept a 90% figure after the 5-hour window had reset, and the pause never cleared. A window whose reset time has passed now counts as empty.
+- **You set the pause lines.** `/caffeine pause 5h 97 week 99` sets the lines, `5h off` or `pause off` turns them off, and `pause default` goes back to 90% / 95%. The lines are kept between sessions.
+- **It works with [usage-bars](https://github.com/VoronFX/claude-vscode-usage-bars).** When usage-bars is installed, caffeine also reads its shared reading of the plan, which covers every open session and is polled while all of them are idle. Another session that pushes the plan over a line pauses this one too. In turn, caffeine publishes what it is doing (`view`: status, next poke, pause, end time, wake), so usage-bars' `caffeine` section can show it in VS Code, where caffeine draws no row of its own.
 
 Claude Code caches the conversation for 1 hour on a Claude subscription, 5 minutes on an API key. Come back after it expires and the next turn writes the whole context to the cache again. With caffeine on, a short poke goes out before the cache expires, so your next turn reads it instead.
 
@@ -21,18 +28,25 @@ Near the usage limit a second row offers the wake:
 
 ## Install
 
-Straight from this repo, which always has the newest version. In Claude Code:
+Remove any other copy first, so that two copies don't both poke. Both keep their settings in the same per-plugin store, so your settings carry over:
 
 ```
-/plugin marketplace add lperezmo/cache-caffeine
-/plugin install cache-caffeine@cache-caffeine
+/plugin uninstall cache-caffeine@anthropic-plugin-directory
+/plugin uninstall cache-caffeine@cache-caffeine
+```
+
+Then, in Claude Code:
+
+```
+/plugin marketplace add VoronFX/cache-caffeine
+/plugin install cache-caffeine@voronfx-caffeine
 ```
 
 Or from a terminal:
 
 ```
-claude plugin marketplace add lperezmo/cache-caffeine
-claude plugin install cache-caffeine@cache-caffeine
+claude plugin marketplace add VoronFX/cache-caffeine
+claude plugin install cache-caffeine@voronfx-caffeine
 ```
 
 Then restart Claude Code (or `/reload-plugins`) and type `/caffeine`. Needs Claude Code 2.1.287 or newer (mods on by default).
@@ -40,14 +54,8 @@ Then restart Claude Code (or `/reload-plugins`) and type `/caffeine`. Needs Clau
 To update later:
 
 ```
-/plugin marketplace update cache-caffeine
-/plugin update cache-caffeine@cache-caffeine
-```
-
-The copy in the Anthropic plugin directory (`cache-caffeine@anthropic-plugin-directory`) is an older version that no longer gets updates. If you have it, remove it first so the two do not both poke:
-
-```
-/plugin uninstall cache-caffeine@anthropic-plugin-directory
+/plugin marketplace update voronfx-caffeine
+/plugin update cache-caffeine@voronfx-caffeine
 ```
 
 ## Use
@@ -64,6 +72,7 @@ The row above the prompt has the switch (`t`), the message editor (`e`), and how
 | `/caffeine every 10m`              | poke this long after the last request (`auto`: 80% of the cache's life, 48m on 1h, 4m on 5m)                                            |
 | `/caffeine ttl 1h`                 | pin the cache TTL (`auto` to detect it again)                                                                                           |
 | `/caffeine idle 8h`                | turn off after this long without a turn of your own                                                                                     |
+| `/caffeine pause 5h 97 week 99`    | pause pokes at these usage lines (default 90% / 95%); `5h off` drops one window's line, `pause off` both, `pause default` restores them |
 | `/caffeine forever`                | no end this time, once you confirm: warm until you turn it off, and the next turn-on has the idle stop again (`idle off` does the same) |
 | `/caffeine band off`               | no row; shows in the status line instead, for when other mods use the band                                                              |
 | `/caffeine auto 100k`              | turn on by itself once the context passes 100k tokens (`off` for never, the default)                                                    |
@@ -78,7 +87,7 @@ The row above the prompt has the switch (`t`), the message editor (`e`), and how
 ## What it does and does not do
 
 - **It sends prompts on your behalf.** Each poke is a real turn: it uses your plan's usage and adds a short exchange to the conversation. A poke is exactly your message (default "poke, just say okay"). A wake is exactly that wake's text (`/caffeine 20 min check the build`), else your wake prompt, else the default ("The usage limit has reset. Pick up where you left off." after a limit reset, "Time's up. Pick up where you left off." at a set time), with `[caffeine]` in front. Nothing from the conversation, a file or anywhere else goes into either.
-- It is off until you turn it on, and only for that session. It waits while Claude is working and pauses when the 5-hour window is over 90% or the weekly one over 95%.
+- It is off until you turn it on, and only for that session. Once on, it stays on for that session across restarts of Claude Code. It waits while Claude is working, and pauses while the 5-hour window is over 90% or the weekly one over 95% (`/caffeine pause` changes or removes these lines). The pause ends when that window resets, even if no request has come in since.
 - It skips the poke once the cache has expired, since that would only write it again. If a poke finds the cache cold anyway (it writes more than a tenth of what it reads), caffeine turns itself off and says so. A compaction or `/clear` empties the cache, so pokes wait for your next message to write it again; a poke that had to write it anyway (the first after a compaction or model switch) never counts as cold.
 - It turns itself off after 8 hours without a turn of your own (change it with `/caffeine idle`), unless you confirm `/caffeine forever` for that run.
 - **What it reads:** the session's usage figures from Claude Code (per-request token counts, the running cost estimate, the 5-hour and weekly limit windows). It does not read your Claude Code settings or environment variables, so if you pin the TTL with `FORCE_PROMPT_CACHING_5M`, `CLAUDE_CODE_PROMPT_CACHE_TTL` or `ENABLE_PROMPT_CACHING_1H`, tell caffeine too with `/caffeine ttl`. From the usage figures it works out the cache TTL, first match wins:
@@ -86,12 +95,14 @@ The row above the prompt has the switch (`t`), the message editor (`e`), and how
   2. Request timing: the cache still read after more than 5 minutes idle means 1 hour; written again inside the hour means 5 minutes.
   3. Claude Code's default for your plan.
 
+  If usage-bars is installed, caffeine also reads usage-bars' shared reading of the 5-hour and weekly windows from Claude Code's session state. It publishes its own status there, for other mods to show.
+
   None of it goes into a poke or a wake prompt. It reads no files and makes no network requests.
 
 - **Tools it calls itself:** none. A wake is caffeine's own timer, which sends the wake prompt the way it sends a poke. `/caffeine forever` asks you to confirm in Claude Code's own question dialog.
 - **Programs it starts:** none. It does not keep the computer awake: wakes and pokes need it on and the session open, so set your power settings to stay awake if you rely on them.
 - **Hooks that see other events:** `prompt.submit` only clears the "limit hit" flag when you send a prompt, and changes nothing. `classic.StopFailure` only notices a reply that failed on the usage limit, to offer the wake. `turn.step` reads each request's usage and leaves the request as it is. `session.compact` and `session.end` only note a compaction or `/clear`, to hold the pokes.
-- The session has to stay open. A booked wake's time is kept in caffeine's own storage, so `claude --resume` picks it back up.
+- The session has to be open for pokes and wakes to go out. Its on/off state and a booked wake are kept in caffeine's own storage under the session id, so a restart or `claude --resume` picks them back up. Entries untouched for a week are dropped.
 
 ## License
 
