@@ -17,8 +17,9 @@ export type Brew = {
 // caffeine's own band is not drawn, as in VS Code). Times are epoch ms, 0 when
 // none. `off`; `waiting` for the first request, or the next one after a
 // compaction or /clear; `warm` while a turn or a poke runs; `poke` with the
-// next poke at `pokeAt`; `paused` by a usage line (`paused` says which, with
-// `resumesAt` its reset); `cold` once the cache has expired.
+// next poke at `pokeAt`; `paused` by a usage line, a full window or a failed
+// poke (`paused` says which, with `resumesAt` when it ends, 0 when unknown);
+// `cold` once the cache has expired.
 export type View = {
   status: 'off' | 'waiting' | 'warm' | 'poke' | 'paused' | 'cold'
   until: number

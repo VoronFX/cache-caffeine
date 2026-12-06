@@ -121,11 +121,23 @@ export function mergeLimits(own: readonly Limit[], other: readonly Limit[]): Lim
   return merged
 }
 
-// Claude Code's automatic choice: 1h on a subscription under its limits (only
-// subscriptions have rate-limit windows), else 5m.
+// Claude Code's automatic choice: 1h on a subscription (only subscriptions
+// have rate-limit windows), else 5m. A full window says nothing here: without
+// extra usage the requests fail, and a reading of 100 can still be under it.
 export function ttlByPlan(limits: readonly Limit[]): number {
-  return limits.length > 0 && limits.every((l) => l.percentUsed < 100) ? TTL_1H : TTL_5M
+  return limits.length > 0 ? TTL_1H : TTL_5M
 }
+
+export const ttlOfReport = (ttl: '5m' | '1h' | undefined): number | null =>
+  ttl === '1h' ? TTL_1H : ttl === '5m' ? TTL_5M : null
+
+// A miss Claude Code put down to a change in the prompt (a compaction, new
+// tools, another model), not to the cache's age.
+export const isPrefixChange = (causes: readonly string[] | undefined): boolean =>
+  causes !== undefined && causes.length > 0 && !causes.some((cause) => cause.startsWith('ttl_expired'))
+
+// A poke into a full window can only fail, whatever lines the person set.
+export const FULL: Lines = { five_hour: 100, seven_day: 100 }
 
 // 1h when one request's cost proves it: the session cost rose by `delta`
 // dollars for `u`, and only the cache write's rate is unknown. The cost is

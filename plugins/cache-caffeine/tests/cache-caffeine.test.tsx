@@ -80,7 +80,7 @@ test('durations, times and the cadence', () => {
   expect(defaultEvery(TTL_1H)).toBe(48 * MIN)
   expect(defaultEvery(TTL_5M)).toBe(4 * MIN)
   expect(ttlByPlan([{ kind: 'five_hour', percentUsed: 19 }])).toBe(TTL_1H)
-  expect(ttlByPlan([{ kind: 'five_hour', percentUsed: 100 }])).toBe(TTL_5M)
+  expect(ttlByPlan([{ kind: 'five_hour', percentUsed: 100 }])).toBe(TTL_1H)
   expect(ttlByPlan([])).toBe(TTL_5M)
   // two Haiku 1h writes (2x), too large for a web search's $0.01 to explain
   const haiku = 'claude-haiku-4-5-20251001'
@@ -183,6 +183,10 @@ let sessionCost: number | undefined
 let stepCost = 0
 // the lines caffeine wrote to the transcript
 let logged: string[] = []
+// Claude Code's prompt cache report, if a test sets one
+let cacheReport: object | undefined
+// null: the next request gets no response
+let stepStop: string | null = 'end_turn'
 
 // The engine beneath caffeine: the UI ops, the prompts it submits, the turns.
 function world(on: On, submitted: string[], crons: { cron: string; prompt: string }[] = [], pushed: string[] = []) {
@@ -214,10 +218,18 @@ function world(on: On, submitted: string[], crons: { cron: string; prompt: strin
   on('session.start', ($, e) => ({ cwd: e.cwd }))
   sessionCost = undefined
   stepCost = 0
+  cacheReport = undefined
+  stepStop = 'end_turn'
   on(
     'session.usage',
     () =>
-      ({ value: { rateLimits: [], ...(sessionCost === undefined ? {} : { cost: { usd: sessionCost } }) } }) as never,
+      ({
+        value: {
+          rateLimits: [],
+          ...(sessionCost === undefined ? {} : { cost: { usd: sessionCost } }),
+          ...(cacheReport === undefined ? {} : { promptCache: cacheReport }),
+        },
+      }) as never,
   )
   on('session.measure', ($, e) => ({ changed: e.changed }) as never)
   on('prompt.submit', ($, e) => {
@@ -237,7 +249,7 @@ function world(on: On, submitted: string[], crons: { cron: string; prompt: strin
       index: e.index,
       answer: 'okay',
       toolUses: [],
-      stopReason: 'end_turn',
+      stopReason: stepStop,
       usage: stepResult,
     } as never
   })
@@ -272,6 +284,18 @@ async function turn(
   } as never)
 }
 
+// A main-thread turn whose one request gets no response and that ends on an API error.
+async function failedTurn($: Engine, id: string, text: string) {
+  await $.turn.start({ text, turnId: id })
+  stepResult = null
+  stepStop = null
+  for await (const _ of $.turn.step({ turnId: id, index: 0, model: 'claude-opus-5-5', messageCount: 3 } as never)) {
+    // nothing streams
+  }
+  stepStop = 'end_turn'
+  await $.turn.complete({ answer: '', durationMs: 900, isAborted: false, turnId: id, reason: 'error' } as never)
+}
+
 const run = ($: Engine, args: string) =>
   $.command.run({
     command: 'caffeine',
@@ -280,7 +304,8 @@ const run = ($: Engine, args: string) =>
     presentation: { isFullscreen: false, columns: 100 },
   })
 
-test('on, it pokes 48 minutes after the last request on a 1h cache, and not on a cold one', async ($, on) => {
+// over three hours of 5-second ticks
+test('on, it pokes 48 minutes after the last request on a 1h cache, and not on a cold one', { timeoutMs: 15_000 }, async ($, on) => {
   const time = mock.clock(on, { now: at(9, 0) })
   mock.store(on, { ttl: TTL_1H })
   const submitted: string[] = []
@@ -1126,4 +1151,109 @@ test('it publishes what it is doing for other mods to draw', async ($, on) => {
   } as never)
   await time.advance(10_000)
   expect(await viewNow()).toMatchObject({ status: 'paused', paused: '5h limit 92%', resumesAt: at(12, 0) })
+})
+
+const limitsAt = (percent: number, resetsAt: number) => ({
+  changed: ['rateLimits'],
+  context: { tokens: 1000, max: 200000, percent: 0.5 },
+  rateLimits: [{ kind: 'five_hour', percentUsed: percent, resetsAt: new Date(resetsAt).toISOString() }],
+})
+
+test("a restart keeps the TTL learned so far; Claude Code's own report outranks every guess", async ($, on) => {
+  const time = mock.clock(on, { now: at(9, 30) })
+  on('session.id', () => ({ value: 'S1' }) as never)
+  const kept = { isOn: true, until: 0, lastAt: at(9, 29), activeAt: at(9, 0), isAutoDeclined: false, isForever: false }
+  const store: Record<string, unknown> = { sessions: { S1: { brew: kept, at: at(9, 29), ttl: TTL_1H } } }
+  on('store.get', ($, e) => ({ value: store[e.key] }) as never)
+  on('store.set', ($, e) => {
+    store[e.key] = e.value
+    return { value: undefined } as never
+  })
+  on('store.delete', ($, e) => {
+    delete store[e.key]
+    return { value: undefined } as never
+  })
+  const submitted: string[] = []
+  world(on, submitted)
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+
+  // no limit figures yet and no request since: the 1h learned before, not a 5m guess
+  expect((await run($, 'status')).text).toContain('Cache TTL 1h (learned before the restart)')
+  await time.advance(10 * MIN)
+  expect(submitted).toEqual([])
+
+  await $.session.measure({ ...limitsAt(20, at(12, 0)), promptCache: { isWarm: true, ttl: '5m' } } as never)
+  expect((await run($, 'status')).text).toContain('Cache TTL 5m (reported by Claude Code)')
+  expect(store.sessions).toMatchObject({ S1: { ttl: TTL_5M } })
+})
+
+test('a full window stops the pokes even with the pause lines off, and leaves the TTL at 1h', async ($, on) => {
+  const time = mock.clock(on, { now: at(9, 0) })
+  mock.store(on, { pauseAt: { five_hour: null, seven_day: null } })
+  const submitted: string[] = []
+  world(on, submitted)
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  await run($, 'on')
+  await turn($, 't1', 'work')
+  await $.session.measure(limitsAt(100, at(10, 30)) as never)
+  await time.advance(48 * MIN + 5_000)
+  expect(submitted).toEqual([])
+  const status = (await run($, 'status')).text
+  expect(status).toContain('caffeine paused · 5h limit 100% until the reset at 10:30')
+  expect(status).toContain('Cache TTL 1h (the subscription default)')
+})
+
+test('a poke that fails near the limit pauses until the reset; one that fails elsewhere waits 10 minutes', async ($, on) => {
+  const time = mock.clock(on, { now: at(9, 0) })
+  mock.store(on, { ttl: TTL_1H, pauseAt: { five_hour: null, seven_day: null } })
+  const submitted: string[] = []
+  world(on, submitted)
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  await run($, 'on')
+  await turn($, 't1', 'work')
+
+  // 99% reads under the limit, but the poke is refused: no StopFailure reaches caffeine
+  await $.session.measure(limitsAt(99, at(10, 20)) as never)
+  await time.advance(48 * MIN + 5_000)
+  expect(submitted.length).toBe(1)
+  await failedTurn($, 't2', 'poke, just say okay')
+  await time.advance(5 * MIN)
+  expect(submitted.length).toBe(1)
+  expect((await run($, 'status')).text).toContain('caffeine paused · the usage limit hit until the reset at 10:20')
+
+  // far from any limit: a failed poke waits 10 minutes, and the cache still dates from 9:00
+  await $.session.measure(limitsAt(20, at(14, 0)) as never)
+  await run($, 'off')
+  await run($, 'on')
+  await turn($, 't3', 'work')
+  await time.advance(48 * MIN + 5_000)
+  expect(submitted.length).toBe(2)
+  await failedTurn($, 't4', 'poke, just say okay')
+  expect((await run($, 'status')).text).toMatch(/caffeine paused · the last poke failed until \d\d:\d\d/)
+  await time.advance(9 * MIN)
+  expect(submitted.length).toBe(2)
+  await time.advance(1 * MIN + 5_000)
+  expect(submitted.length).toBe(3)
+})
+
+test('a poke that rewrites a compacted conversation stays on, even when the compaction hook never ran', async ($, on) => {
+  const time = mock.clock(on, { now: at(9, 0) })
+  mock.store(on, { ttl: TTL_1H })
+  const submitted: string[] = []
+  world(on, submitted)
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  await run($, 'on')
+  await turn($, 't1', 'work')
+  await time.advance(48 * MIN + 5_000)
+  expect(submitted.length).toBe(1)
+  cacheReport = { isWarm: true, ttl: '1h', lastMissCauses: ['messages_rewritten'] }
+  const rewrite = {
+    input_tokens: 10,
+    output_tokens: 3,
+    cache_read_input_tokens: 0,
+    cache_creation_input_tokens: 90_000,
+    model: 'claude-opus-5-5',
+  }
+  await turn($, 't2', 'poke, just say okay', rewrite, rewrite)
+  expect((await run($, 'status')).text).toContain('caffeine on')
 })

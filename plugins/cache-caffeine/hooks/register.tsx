@@ -11,6 +11,8 @@ import {
   dollars,
   equivalents,
   expireLimits,
+  FULL,
+  isPrefixChange,
   LIMIT_LINE,
   mergeLimits,
   nextPokeAt,
@@ -28,6 +30,7 @@ import {
   TTL_5M,
   ttlByPlan,
   ttlFromCost,
+  ttlOfReport,
   warmth,
   writeRate,
 } from './brew'
@@ -58,10 +61,11 @@ const OFF_VIEW: View = {
 const view = atom({ plugin: 'cache-caffeine', key: 'view' } as const, OFF_VIEW)
 
 // The host's atom dies with the process; the store outlives it. Each session's
-// Brew is kept there under its id, and dropped a week after it last changed.
+// Brew is kept there under its id, and dropped a week after it last changed,
+// with the TTL learned so far, which a new process would otherwise guess.
 const SESSIONS_KEY = 'sessions'
 const SESSIONS_KEPT = 7 * 24 * 60 * 60_000
-type KeptBrew = { brew: Brew; at: number }
+type KeptBrew = { brew: Brew; at: number; ttl?: number }
 
 // usage-bars' shared reading of the plan's windows: newer than the session's
 // own while it sits idle. Not a dependency, so its shape is checked here.
@@ -94,9 +98,12 @@ type Caffeine = Brew & {
   limits: Limit[]
   context: number
   model: string
-  // the TTL sources, in ttlOf's order: the person's override, a 1h cost
-  // reading, request timing; else Claude Code's choice by plan
+  // the TTL sources, in ttlOf's order: the person's override, Claude Code's
+  // own report, a 1h cost reading, request timing, what was learned before a
+  // restart; else Claude Code's choice by plan
   ttl: number | null
+  reportedTtl: number | null
+  keptTtl: number | null
   // only ever 1h (a 1.25x cost cannot tell 5m from 1h); cleared by a cache found cold
   // inside the hour, unless that request priced at 1h itself
   measuredTtl: number | null
@@ -135,6 +142,9 @@ type Caffeine = Brew & {
   armed: Armed | null
   // the last reply failed on the usage limit
   isHit: boolean
+  // a poke failed: no pokes until then (the reset of the window it hit, or a
+  // short wait when no window was near)
+  failedUntil: number
   // the reset someone said "not now" to; the wake row stays down until it passes
   dismissed: number
   // caffeine was off when the wake was booked, and comes off with it
@@ -145,14 +155,16 @@ const MINUTE = 60_000
 // `/caffeine warm` alone
 const WARM = 60 * MINUTE
 
-// a 1h-priced request, then timing, then the plan
-const ttlOf = (c: Caffeine) => c.ttl ?? c.measuredTtl ?? c.timedTtl ?? ttlByPlan(c.limits)
+const learnedTtl = (c: Caffeine) => c.reportedTtl ?? c.measuredTtl ?? c.timedTtl ?? c.keptTtl
+const ttlOf = (c: Caffeine) => c.ttl ?? learnedTtl(c) ?? ttlByPlan(c.limits)
 
 // Where the TTL comes from, for /caffeine status.
 function ttlSource(c: Caffeine): string {
   if (c.ttl !== null) return 'set with /caffeine ttl'
+  if (c.reportedTtl !== null) return 'reported by Claude Code'
   if (c.measuredTtl !== null) return 'measured from what requests cost'
   if (c.timedTtl !== null) return 'measured from request timing'
+  if (c.keptTtl !== null) return 'learned before the restart'
   if (c.limits.length) return 'the subscription default'
   return c.lastAt ? 'the API-key default' : 'a guess until the first reply shows the plan'
 }
@@ -209,7 +221,10 @@ async function keep($: EngineInterface, c: Caffeine): Promise<void> {
     const others = Object.entries(keptSessions(await $.store.get(SESSIONS_KEY))).filter(
       ([key, k]) => key !== id && now - k.at < SESSIONS_KEPT,
     )
-    await $.store.set(SESSIONS_KEY, { ...Object.fromEntries(others), [id]: { brew: kept, at: now } })
+    const entry: KeptBrew = { brew: kept, at: now }
+    const ttl = learnedTtl(c)
+    if (ttl !== null) entry.ttl = ttl
+    await $.store.set(SESSIONS_KEY, { ...Object.fromEntries(others), [id]: entry })
   } catch {
     // the host's atom still has it for this process
   }
@@ -230,14 +245,16 @@ function keptSessions(stored: unknown): Record<string, KeptBrew> {
 // The session's Brew: the store's copy when there is one (it outlives the
 // process and is written with every change), else the host's atom (a reload
 // in this process). `isNewProcess` when only the store had it.
-async function restore($: EngineInterface): Promise<{ brew: Brew; isNewProcess: boolean } | null> {
+type Restored = { brew: Brew; isNewProcess: boolean; ttl: number | null }
+async function restore($: EngineInterface): Promise<Restored | null> {
   const id = await sessionKey($)
   const stored = id ? keptSessions(await $.store.get(SESSIONS_KEY).catch(() => undefined))[id] : undefined
   const held = await $.state.get({ plugin: 'cache-caffeine', key: 'brew' }).catch(() => null)
+  const ttl = stored?.ttl === TTL_1H || stored?.ttl === TTL_5M ? stored.ttl : null
   if (stored) {
-    return { brew: { ...stored.brew }, isNewProcess: !held || held.version === 0 }
+    return { brew: { ...stored.brew }, isNewProcess: !held || held.version === 0, ttl }
   }
-  return held && held.value ? { brew: held.value, isNewProcess: false } : null
+  return held && held.value ? { brew: held.value, isNewProcess: false, ttl } : null
 }
 
 // The session's own figures, with usage-bars' shared reading merged in when it
@@ -275,7 +292,8 @@ function describe(c: Caffeine, now: number): { text: string; color?: string; isD
   const v = viewOf(c, now)
   switch (v.status) {
     case 'paused': {
-      const resumes = v.resumesAt ? ` until the reset at ${clock(v.resumesAt, now)}` : ''
+      const isReset = pauseOf(c, now)?.isReset ?? true
+      const resumes = v.resumesAt ? ` until ${isReset ? 'the reset at ' : ''}${clock(v.resumesAt, now)}` : ''
       return { text: `caffeine paused · ${v.paused}${resumes}${tail}`, color: 'yellow' }
     }
     case 'waiting': {
@@ -294,6 +312,19 @@ function describe(c: Caffeine, now: number): { text: string; color?: string; isD
   }
 }
 
+// Why pokes wait, if they do: a usage line, a full window, or a failed poke.
+type Pause = { paused: string; resumesAt: number; isReset: boolean }
+function pauseOf(c: Caffeine, now: number): Pause | null {
+  const over = overLine(c.limits, c.lines) ?? overLine(c.limits, FULL)
+  if (over) return { paused: `${over.label} limit ${over.percent}%`, resumesAt: over.resetsAt ?? 0, isReset: true }
+  if (c.failedUntil > now) {
+    return c.isHit
+      ? { paused: 'the usage limit hit', resumesAt: c.failedUntil, isReset: true }
+      : { paused: 'the last poke failed', resumesAt: c.failedUntil, isReset: false }
+  }
+  return null
+}
+
 function viewOf(c: Caffeine, now: number): View {
   if (!c.isOn) return { ...OFF_VIEW, pokes: c.pokes, wakeAt: c.armed?.at ?? 0 }
   const base: View = {
@@ -303,10 +334,8 @@ function viewOf(c: Caffeine, now: number): View {
     pokes: c.pokes,
     wakeAt: c.armed?.at ?? 0,
   }
-  const over = overLine(c.limits, c.lines)
-  if (over) {
-    return { ...base, status: 'paused', paused: `${over.label} limit ${over.percent}%`, resumesAt: over.resetsAt ?? 0 }
-  }
+  const pause = pauseOf(c, now)
+  if (pause) return { ...base, status: 'paused', paused: pause.paused, resumesAt: pause.resumesAt }
   if (c.lastAt === 0) return { ...base, status: 'waiting' }
   if (c.isBusy || c.poke !== 'none') return { ...base, status: 'warm' }
   if (now - c.lastAt >= ttlOf(c)) return { ...base, status: 'cold' }
@@ -399,7 +428,7 @@ async function tick($: EngineInterface, c: Caffeine): Promise<void> {
     return
   }
   // a poke into a cold cache would only write it again
-  if (c.isBusy || c.lastAt === 0 || overLine(c.limits, c.lines) || now - c.lastAt >= ttlOf(c)) {
+  if (c.isBusy || c.lastAt === 0 || pauseOf(c, now) || now - c.lastAt >= ttlOf(c)) {
     return
   }
   const due = nextPokeAt(c.lastAt, everyOf(c))
@@ -647,6 +676,30 @@ const help = [
   '/caffeine status       what it is doing',
 ].join('\n')
 
+// A reply failed on the usage limit: pokes wait for the window's reset.
+async function noteHit($: EngineInterface, c: Caffeine): Promise<void> {
+  c.isHit = true
+  const block = blocking(c.limits)
+  if (block) c.failedUntil = Math.max(c.failedUntil, block.resetsAt)
+  if (!c.armed && (await setting($, 'wakeAuto', false))) {
+    await armAtReset($, c)
+  }
+  $.ui.invalidate('ui.render')
+}
+
+// A turn that died on an API error. Near a usage line that is the limit: the
+// StopFailure hook that says so can be held back by another plugin. A failed
+// poke anywhere else waits a while.
+const FAILED_WAIT = 10 * MINUTE
+async function noteFailure($: EngineInterface, c: Caffeine, isPoke: boolean): Promise<void> {
+  if (blocking(c.limits) && isNear(c.limits)) {
+    await noteHit($, c)
+  } else if (isPoke) {
+    c.isHit = false
+    c.failedUntil = (await $.clock.now()) + FAILED_WAIT
+  }
+}
+
 async function hold($: EngineInterface, c: Caffeine, by: string): Promise<void> {
   c.lastAt = 0
   c.heldBy = by
@@ -674,6 +727,8 @@ export const register: Register = (on) => {
     context: 0,
     model: '',
     ttl: null,
+    reportedTtl: null,
+    keptTtl: null,
     measuredTtl: null,
     isPriced: false,
     timedTtl: null,
@@ -694,6 +749,7 @@ export const register: Register = (on) => {
     bandId: '',
     armed: null,
     isHit: false,
+    failedUntil: 0,
     dismissed: 0,
     isWakeLit: false,
   }
@@ -707,10 +763,14 @@ export const register: Register = (on) => {
     const started = await next(e)
     await load($, c)
     const restored = await restore($).catch(() => null)
-    if (restored) Object.assign(c, restored.brew)
+    if (restored) {
+      Object.assign(c, restored.brew)
+      c.keptTtl = restored.ttl
+    }
     try {
       const usage = await $.session.usage()
       c.limits = [...usage.rateLimits]
+      c.reportedTtl = ttlOfReport(usage.promptCache?.ttl)
     } catch {
       // the first reply brings them
     }
@@ -745,6 +805,11 @@ export const register: Register = (on) => {
     const wasNear = isNear(c.limits)
     c.limits = [...e.rateLimits]
     c.context = e.context?.tokens ?? c.context
+    const reported = ttlOfReport(e.promptCache?.ttl)
+    if (reported !== null && reported !== c.reportedTtl) {
+      c.reportedTtl = reported
+      await keep($, c)
+    }
     if (c.autoAt && !c.isOn && !c.isAutoDeclined && c.context >= c.autoAt) {
       await switchOn($, c, true)
       tell($, `on: the context passed ${sized(c.autoAt)} tokens. /caffeine off turns it off for this session.`)
@@ -762,13 +827,7 @@ export const register: Register = (on) => {
   })
 
   on('classic.StopFailure', async ($, e, next) => {
-    if (e.error === 'rate_limit') {
-      c.isHit = true
-      if (!c.armed && (await setting($, 'wakeAuto', false))) {
-        await armAtReset($, c)
-      }
-      $.ui.invalidate('ui.render')
-    }
+    if (e.error === 'rate_limit') await noteHit($, c)
     return next(e)
   })
 
@@ -787,22 +846,38 @@ export const register: Register = (on) => {
     // writes the cache whatever the TTL
     const isExempt = c.lastAt === 0 || c.isRestored || (c.model !== '' && c.model !== e.model)
     c.isRestored = false
-    if (isExempt && c.poke === 'running') c.isPokeExempt = true
     c.model = e.model
+    const lastAt = c.lastAt
+    const heldBy = c.heldBy
     c.lastAt = at
     c.heldBy = ''
     void keep($, c)
     const before = await costNow($)
     const result = yield* next(e)
-    const after = await costNow($)
+    if (!result.usage && result.stopReason === null) {
+      // no response: the cache was neither read nor written
+      c.lastAt = lastAt
+      c.heldBy = heldBy
+      void keep($, c)
+      return result
+    }
+    const after = await $.session.usage().catch(() => null)
+    const learned = learnedTtl(c)
+    c.reportedTtl = ttlOfReport(after?.promptCache?.ttl) ?? c.reportedTtl
+    // a rewrite Claude Code put down to a changed prompt (a compaction among them) was no expiry
+    const isRewrite = isExempt || isPrefixChange(after?.promptCache?.lastMissCauses)
+    if (isRewrite && c.poke === 'running') c.isPokeExempt = true
     if (result.usage) {
+      const usd = after?.cost?.usd
       const priced =
-        before !== null && after !== null
-          ? ttlFromCost(after - before, result.usage, result.usage.model || e.model)
+        before !== null && typeof usd === 'number'
+          ? ttlFromCost(usd - before, result.usage, result.usage.model || e.model)
           : null
       c.isPriced = priced !== null
       if (priced !== null) c.measuredTtl = priced
-      const timing = readTiming(gap, result.usage, isExempt)
+      c.failedUntil = 0
+      c.isHit = false
+      const timing = readTiming(gap, result.usage, isRewrite)
       // a rewrite priced at 1h was no expiry, so it says nothing about a 5m TTL
       if (timing.ttl !== null && !(timing.isCold && priced !== null)) c.timedTtl = timing.ttl
       if (timing.isCold) {
@@ -816,6 +891,7 @@ export const register: Register = (on) => {
       }
       if (priced !== null || timing.ttl !== null || timing.isCold) void refresh($, c)
     }
+    if (learnedTtl(c) !== learned) void keep($, c)
     return result
   })
 
@@ -834,7 +910,9 @@ export const register: Register = (on) => {
   on('turn.complete', async ($, e, next) => {
     if (e.agentId === undefined) {
       c.isBusy = false
-      if (c.poke === 'running' && e.turnId === c.pokeTurnId) {
+      const isPoke = c.poke === 'running' && e.turnId === c.pokeTurnId
+      if (e.reason === 'error') await noteFailure($, c, isPoke)
+      if (isPoke) {
         c.poke = 'none'
         c.pokes += 1
         if (e.usage) {
