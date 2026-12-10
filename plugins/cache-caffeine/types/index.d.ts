@@ -19,7 +19,9 @@ export type Brew = {
 // compaction or /clear; `warm` while a turn or a poke runs; `poke` with the
 // next poke at `pokeAt`; `paused` by a usage line, a full window or a failed
 // poke (`paused` says which, with `resumesAt` when it ends, 0 when unknown);
-// `cold` once the cache has expired.
+// `cold` once the cache has expired. `warmUntil` counts fork pokes, which
+// Claude Code's own cache estimate does not see; `pokedAt` is the last poke
+// that got its answer, `pokedBy` `fork` or `turn` ('' before one).
 export type View = {
   status: 'off' | 'waiting' | 'warm' | 'poke' | 'paused' | 'cold'
   until: number
@@ -28,6 +30,8 @@ export type View = {
   paused: string
   resumesAt: number
   pokes: number
+  pokedAt: number
+  pokedBy: '' | 'fork' | 'turn'
   wakeAt: number
 }
 

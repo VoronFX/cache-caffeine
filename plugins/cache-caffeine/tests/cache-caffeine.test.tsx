@@ -865,7 +865,7 @@ test('a poke that finds the cache cold turns caffeine off; timing sets the TTL w
   await turn($, 'p1', 'poke, just say okay', cold, cold)
   const status = (await run($, 'status')).text
   expect(status).toContain('caffeine off')
-  expect(status).toContain('The last poke found the cache cold.')
+  expect(status).toContain('The last poke, at 10:08 by turn, found the cache cold.')
   expect(status).toContain('The cache last went cold before 10:08, after 48m idle.')
 })
 
@@ -898,7 +898,9 @@ test('a turn left open on a question is kept warm by forks, which leave the conv
   expect(forked[1]).toMatch(/^poke, just say okay\n\nYou have no tools here/)
   expect(logged.join('\n')).toContain('poked by a fork: read 90k from the cache, wrote 40; it said: \\"okay\\"')
   expect(submitted).toEqual([])
-  expect((await run($, 'status')).text).toContain('1 poke')
+  const status = (await run($, 'status')).text
+  expect(status).toContain('1 poke, last 09:49 by fork')
+  expect(status).toContain('The last poke, at 09:49 by fork, found the cache warm.')
 
   // the fork read the cache: the next one 48 minutes after it
   await time.advance(47 * MIN)

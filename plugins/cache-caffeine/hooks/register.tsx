@@ -56,6 +56,8 @@ const OFF_VIEW: View = {
   paused: '',
   resumesAt: 0,
   pokes: 0,
+  pokedAt: 0,
+  pokedBy: '',
   wakeAt: 0,
 }
 const view = atom({ plugin: 'cache-caffeine', key: 'view' } as const, OFF_VIEW)
@@ -97,6 +99,10 @@ type Caffeine = Brew & {
   isForking: boolean
   tools: string
   pokes: number
+  // the last poke that got its answer, and whether it was a fork; Claude Code
+  // sees no fork, so its own cache estimate needs this beside it
+  pokedAt: number
+  pokedBy: '' | 'fork' | 'turn'
   // what the pokes cost this session, in input-token equivalents
   spent: number
   lastPoke: Usage | null
@@ -293,7 +299,9 @@ function describe(c: Caffeine, now: number): { text: string; color?: string; isD
   if (!c.isOn) {
     return { text: 'caffeine off', isDim: true }
   }
-  const tail = [c.pokes ? `${c.pokes} poke${c.pokes === 1 ? '' : 's'}` : '', howLong(c, now)]
+  const pokes = c.pokes ? `${c.pokes} poke${c.pokes === 1 ? '' : 's'}` : ''
+  const last = c.pokedAt ? `, last ${clock(c.pokedAt, now)}${c.pokedBy === 'fork' ? ' by fork' : ''}` : ''
+  const tail = [pokes && pokes + last, howLong(c, now)]
     .filter(Boolean)
     .map((t) => ` · ${t}`)
     .join('')
@@ -334,12 +342,13 @@ function pauseOf(c: Caffeine, now: number): Pause | null {
 }
 
 function viewOf(c: Caffeine, now: number): View {
-  if (!c.isOn) return { ...OFF_VIEW, pokes: c.pokes, wakeAt: c.armed?.at ?? 0 }
+  const poked = { pokes: c.pokes, pokedAt: c.pokedAt, pokedBy: c.pokedBy }
+  if (!c.isOn) return { ...OFF_VIEW, ...poked, wakeAt: c.armed?.at ?? 0 }
   const base: View = {
     ...OFF_VIEW,
+    ...poked,
     until: c.until,
     warmUntil: c.lastAt ? c.lastAt + ttlOf(c) : 0,
-    pokes: c.pokes,
     wakeAt: c.armed?.at ?? 0,
   }
   const pause = pauseOf(c, now)
@@ -445,7 +454,7 @@ async function forkPoke($: EngineInterface, c: Caffeine, now: number): Promise<v
   )
   if (r?.isAnswered) {
     if (!pokeWasCold(r.usage)) c.lastAt = Math.max(c.lastAt, now)
-    await pokeDone($, c, r.usage, c.model, false)
+    await pokeDone($, c, r.usage, c.model, false, 'fork')
   } else if (r && r.reason === 'api-error') {
     await noteFailure($, c, true)
   } else if (!c.isBusy) {
@@ -461,8 +470,17 @@ async function forkPoke($: EngineInterface, c: Caffeine, now: number): Promise<v
 
 // Counts a finished poke; one that found the cache cold turns caffeine off,
 // unless it had to write the cache anyway.
-async function pokeDone($: EngineInterface, c: Caffeine, usage: Usage, model: string, isExempt: boolean) {
+async function pokeDone(
+  $: EngineInterface,
+  c: Caffeine,
+  usage: Usage,
+  model: string,
+  isExempt: boolean,
+  by: 'fork' | 'turn',
+) {
   c.pokes += 1
+  c.pokedAt = await $.clock.now()
+  c.pokedBy = by
   c.lastPoke = usage
   c.spent += equivalents(usage, model, ttlOf(c))
   if (isExempt) return
@@ -803,6 +821,8 @@ export const register: Register = (on) => {
     isForking: true,
     tools: '',
     pokes: 0,
+    pokedAt: 0,
+    pokedBy: '',
     spent: 0,
     lastPoke: null,
     lastWarm: null,
@@ -1002,7 +1022,7 @@ export const register: Register = (on) => {
         const isExempt = c.isPokeExempt
         c.isPokeExempt = false
         // a poke that had to write the cache anyway says nothing about the pokes before it
-        if (e.usage) await pokeDone($, c, e.usage, e.usage.model || c.model, isExempt)
+        if (e.usage) await pokeDone($, c, e.usage, e.usage.model || c.model, isExempt, 'turn')
         else c.pokes += 1
       }
       await keep($, c)
@@ -1188,7 +1208,9 @@ export const register: Register = (on) => {
           `Cache TTL ${ttlLabel(ttlOf(c))} (${ttlSource(c)}) · poke ${span(everyOf(c))} after the last request${c.every === null ? ' (auto)' : ''}`,
           `${c.isForever ? 'No idle stop this time: on until you turn it off' : `Off by itself after ${span(c.idle)} idle`} · auto ${c.autoAt ? `past ${sized(c.autoAt)}` : 'off'} · band ${c.isBanded ? 'on' : 'off'}`,
           `Pauses at: ${describeLines(c.lines)}`,
-          c.lastWarm === null ? '' : `The last poke found the cache ${c.lastWarm ? 'warm' : 'cold'}.`,
+          c.lastWarm === null
+            ? ''
+            : `The last poke${c.pokedAt ? `, at ${clock(c.pokedAt, now)} by ${c.pokedBy}` : ''}, found the cache ${c.lastWarm ? 'warm' : 'cold'}.`,
           c.coldAt ? `The cache last went cold before ${clock(c.coldAt, now)}, after ${span(c.coldGap)} idle.` : '',
           `The poke says: ${c.message} · pokes by ${c.isForking ? 'fork' : 'turn'}`,
           c.armed
