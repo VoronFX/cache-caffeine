@@ -187,6 +187,11 @@ let logged: string[] = []
 let cacheReport: object | undefined
 // null: the next request gets no response
 let stepStop: string | null = 'end_turn'
+// what a fork answers (null: nothing to fork, as after a restart), and the prompts forked
+let forkUsage: object | null = null
+let forked: string[] = []
+// the session's tools, as names
+let tools: string[] = []
 
 // The engine beneath caffeine: the UI ops, the prompts it submits, the turns.
 function world(on: On, submitted: string[], crons: { cron: string; prompt: string }[] = [], pushed: string[] = []) {
@@ -205,6 +210,18 @@ function world(on: On, submitted: string[], crons: { cron: string; prompt: strin
     }
     return { deny: 'unexpected' }
   })
+  forkUsage = null
+  forked = []
+  tools = ['Read', 'Bash']
+  on('model.fork', ($, e) => {
+    forked.push(e.prompt)
+    return {
+      value: forkUsage
+        ? { isAnswered: true, text: 'okay', usage: forkUsage }
+        : { isAnswered: false, reason: 'nothing-to-fork' },
+    } as never
+  })
+  on('tool.list', () => ({ value: tools.map((name) => ({ name, description: name, mcp: false })) }) as never)
   on('ui.toast', () => ({ value: undefined }))
   logged = []
   on('ui.log', ($, e) => {
@@ -850,6 +867,83 @@ test('a poke that finds the cache cold turns caffeine off; timing sets the TTL w
   expect(status).toContain('caffeine off')
   expect(status).toContain('The last poke found the cache cold.')
   expect(status).toContain('The cache last went cold before 10:08, after 48m idle.')
+})
+
+// over two hours of 5-second ticks
+test('a turn left open on a question is kept warm by forks, which leave the conversation alone', { timeoutMs: 15_000 }, async ($, on) => {
+  const time = mock.clock(on, { now: at(9, 0) })
+  mock.store(on, { ttl: TTL_1H })
+  const submitted: string[] = []
+  world(on, submitted)
+  const warm = { input_tokens: 10, output_tokens: 3, cache_read_input_tokens: 90_000, cache_creation_input_tokens: 40 }
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  await run($, 'on')
+
+  // the turn's request asks a question, and the turn waits on the person
+  await $.turn.start({ text: 'plan it', turnId: 't1' })
+  stepResult = null
+  for await (const _ of $.turn.step({ turnId: 't1', index: 0, model: 'claude-opus-5-5', messageCount: 3 } as never)) {
+    // nothing streams
+  }
+  await time.advance(48 * MIN + 5_000)
+  expect(submitted).toEqual([])
+  expect(forked.length).toBe(1)
+  expect(logged.join('\n')).toContain('a fork poke got no reply (nothing-to-fork)')
+  // nothing to fork: tried again a minute later, not every tick
+  await time.advance(30_000)
+  expect(forked.length).toBe(1)
+  forkUsage = warm
+  await time.advance(35_000)
+  expect(forked.length).toBe(2)
+  expect(forked[1]).toMatch(/^poke, just say okay\n\nYou have no tools here/)
+  expect(logged.join('\n')).toContain('poked by a fork: read 90k from the cache, wrote 40; it said: \\"okay\\"')
+  expect(submitted).toEqual([])
+  expect((await run($, 'status')).text).toContain('1 poke')
+
+  // the fork read the cache: the next one 48 minutes after it
+  await time.advance(47 * MIN)
+  expect(forked.length).toBe(2)
+  await time.advance(1 * MIN + 5_000)
+  expect(forked.length).toBe(3)
+
+  // a fork that found the cache cold turns caffeine off
+  forkUsage = { input_tokens: 10, output_tokens: 3, cache_read_input_tokens: 1_000, cache_creation_input_tokens: 89_000 }
+  await time.advance(48 * MIN + 5_000)
+  expect(forked.length).toBe(4)
+  expect((await run($, 'status')).text).toContain('caffeine off')
+  expect(submitted).toEqual([])
+})
+
+test('an idle session is poked by forks, but by a turn once the tool list changed or with forks off', { timeoutMs: 15_000 }, async ($, on) => {
+  const time = mock.clock(on, { now: at(9, 0) })
+  mock.store(on, { ttl: TTL_1H })
+  const submitted: string[] = []
+  world(on, submitted)
+  forkUsage = { input_tokens: 10, output_tokens: 3, cache_read_input_tokens: 90_000, cache_creation_input_tokens: 0 }
+  await $.session.start({ cwd: 'D:\\work', surface: 'terminal', isInteractive: true })
+  await run($, 'on')
+  await turn($, 't1', 'fix the tests')
+
+  await time.advance(48 * MIN + 5_000)
+  expect(forked.length).toBe(1)
+  expect(submitted).toEqual([])
+
+  // an MCP server came while the session sat idle: the fork would warm the old tools
+  tools = ['Read', 'Bash', 'mcp__docs__search']
+  await time.advance(48 * MIN + 5_000)
+  expect(forked.length).toBe(1)
+  expect(submitted).toEqual(['poke, just say okay'])
+  await turn($, 'p1', 'poke, just say okay')
+
+  // the poke's request carried the new tools: forks again
+  await time.advance(48 * MIN + 5_000)
+  expect(forked.length).toBe(2)
+
+  expect((await run($, 'fork off')).text).toContain('turns of their own')
+  await time.advance(48 * MIN + 5_000)
+  expect(forked.length).toBe(2)
+  expect(submitted.length).toBe(2)
+  expect((await run($, 'status')).text).toContain('pokes by turn')
 })
 
 const SUMMARY = [{ role: 'user', text: 'the summary', toolUses: [] }]

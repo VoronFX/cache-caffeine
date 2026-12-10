@@ -85,10 +85,17 @@ type KeptWake = { session: string; at: number; label: string; text?: string }
 type Caffeine = Brew & {
   // a main-thread turn is running; its own requests keep the cache warm
   isBusy: boolean
-  // a poke submitted, then running in its own turn
-  poke: 'none' | 'sent' | 'running'
+  // a poke submitted, then running in its own turn; or forked off a turn left open
+  // (a question or a permission ask waiting on the person, a long tool call)
+  poke: 'none' | 'sent' | 'running' | 'forked'
   pokeTurnId: string
   sentAt: number
+  // a fork that was cut or got no text is tried again from here
+  forkAgainAt: number
+  // pokes go as forks (the setting); the tool list at the last main-thread request,
+  // '' when unknown, since a fork re-sends that request's tools
+  isForking: boolean
+  tools: string
   pokes: number
   // what the pokes cost this session, in input-token equivalents
   spent: number
@@ -190,6 +197,7 @@ async function load($: EngineInterface, c: Caffeine): Promise<void> {
   c.message = await setting($, 'message', DEFAULT_MESSAGE)
   c.every = (await setting($, 'every', null)) as number | null
   c.isBanded = await setting($, 'band', true)
+  c.isForking = await setting($, 'fork', true)
   c.idle = (await setting($, 'idle', DEFAULT_IDLE)) || DEFAULT_IDLE
   c.ttl = (await setting($, 'ttl', null)) as number | null
   c.autoAt = await setting($, 'autoAt', 0)
@@ -337,7 +345,7 @@ function viewOf(c: Caffeine, now: number): View {
   const pause = pauseOf(c, now)
   if (pause) return { ...base, status: 'paused', paused: pause.paused, resumesAt: pause.resumesAt }
   if (c.lastAt === 0) return { ...base, status: 'waiting' }
-  if (c.isBusy || c.poke !== 'none') return { ...base, status: 'warm' }
+  if (c.poke !== 'none') return { ...base, status: 'warm' }
   if (now - c.lastAt >= ttlOf(c)) return { ...base, status: 'cold' }
   return { ...base, status: 'poke', pokeAt: nextPokeAt(c.lastAt, everyOf(c))! }
 }
@@ -385,20 +393,91 @@ async function switchOn($: EngineInterface, c: Caffeine, isOn: boolean, until = 
   c.isForever = false
   if (isOn) {
     c.activeAt = await $.clock.now()
-  } else if (c.poke === 'sent') {
+  } else if (c.poke === 'sent' || c.poke === 'forked') {
     c.poke = 'none'
   }
   await keep($, c)
   await refresh($, c)
 }
 
-// Sends the poke: a prompt of its own, run once the session is idle.
-function poke($: EngineInterface, c: Caffeine, now: number): void {
+// Sends the poke, as a fork of the main thread's last request where it can: that
+// reads the cache and leaves the conversation as it is. A turn left open (a
+// question or a permission ask waiting on the person) would hold a submitted
+// prompt back while the cache runs out, so there it is always a fork. A fork
+// re-sends the last request's tools, so once the tool list has changed (an MCP
+// server came or went) a submitted prompt writes the prefix the next turn sends.
+// After a restart there is no last request to fork until one has run.
+async function poke($: EngineInterface, c: Caffeine, now: number): Promise<void> {
+  const canFork = c.isForking && !c.isRestored && c.tools !== '' && (await toolPrint($)) === c.tools
+  if (c.isBusy || canFork) {
+    void forkPoke($, c, now)
+    return
+  }
+  submitPoke($, c, now)
+}
+
+const toolPrint = async ($: EngineInterface): Promise<string> =>
+  JSON.stringify((await $.tool.list().catch(() => [])).map((t) => [t.name, t.description]))
+
+function submitPoke($: EngineInterface, c: Caffeine, now: number): void {
   c.poke = 'sent'
   c.sentAt = now
   void $.prompt.submit({ text: c.message }).catch(() => {
     c.poke = 'none'
   })
+}
+
+// A fork has every tool refused; a model that reaches for one anyway makes a
+// second request, which reads the whole conversation again.
+const FORK_NOTE = 'You have no tools here: answer in one word, without calling any tool or thinking it over.'
+
+async function forkPoke($: EngineInterface, c: Caffeine, now: number): Promise<void> {
+  c.poke = 'forked'
+  c.sentAt = now
+  const r = await $.model.fork({ prompt: `${c.message}\n\n${FORK_NOTE}` }).catch(() => null)
+  if (c.poke !== 'forked') return
+  c.poke = 'none'
+  // a fork leaves nothing in the transcript, so this line is its only trace
+  $.ui.log(
+    r?.isAnswered
+      ? `caffeine: poked by a fork: read ${sized(r.usage.cache_read_input_tokens)} from the cache, wrote ${sized(r.usage.cache_creation_input_tokens)}; it said: ${JSON.stringify(r.text.slice(0, 200))}`
+      : `caffeine: a fork poke got no reply (${r ? r.reason : 'refused'}).`,
+  )
+  if (r?.isAnswered) {
+    if (!pokeWasCold(r.usage)) c.lastAt = Math.max(c.lastAt, now)
+    await pokeDone($, c, r.usage, c.model, false)
+  } else if (r && r.reason === 'api-error') {
+    await noteFailure($, c, true)
+  } else if (!c.isBusy) {
+    // nothing to fork (a restart), or no fork at all: a turn of its own
+    submitPoke($, c, now)
+    return
+  } else {
+    c.forkAgainAt = now + MINUTE
+  }
+  await keep($, c)
+  await refresh($, c)
+}
+
+// Counts a finished poke; one that found the cache cold turns caffeine off,
+// unless it had to write the cache anyway.
+async function pokeDone($: EngineInterface, c: Caffeine, usage: Usage, model: string, isExempt: boolean) {
+  c.pokes += 1
+  c.lastPoke = usage
+  c.spent += equivalents(usage, model, ttlOf(c))
+  if (isExempt) return
+  if (!pokeWasCold(usage)) {
+    c.lastWarm = true
+    return
+  }
+  c.lastWarm = false
+  // a poke inside the TTL found it cold: not 1h, unless the poke's own cost says so
+  if (!c.isPriced) c.measuredTtl = null
+  await switchOn($, c, false)
+  tell(
+    $,
+    `turned off: its poke found the cache cold (rewrote ${sized(usage.cache_creation_input_tokens)} tokens), so pokes were not keeping it warm. /caffeine status may say why; turn it on again to retry.`,
+  )
 }
 
 async function tick($: EngineInterface, c: Caffeine): Promise<void> {
@@ -423,17 +502,17 @@ async function tick($: EngineInterface, c: Caffeine): Promise<void> {
     return
   }
   if (c.poke !== 'none') {
-    // a poke that never got its turn (a dialog, a closed prompt) stops blocking the rest
-    if (c.poke === 'sent' && now - c.sentAt > 10 * MINUTE) c.poke = 'none'
+    // a poke that never got its turn (a closed prompt) or a fork that never answered stops blocking the rest
+    if ((c.poke === 'sent' || c.poke === 'forked') && now - c.sentAt > 10 * MINUTE) c.poke = 'none'
     return
   }
   // a poke into a cold cache would only write it again
-  if (c.isBusy || c.lastAt === 0 || pauseOf(c, now) || now - c.lastAt >= ttlOf(c)) {
+  if (c.lastAt === 0 || pauseOf(c, now) || now - c.lastAt >= ttlOf(c) || now < c.forkAgainAt) {
     return
   }
   const due = nextPokeAt(c.lastAt, everyOf(c))
   if (due !== null && now >= due) {
-    poke($, c, now)
+    await poke($, c, now)
   }
 }
 
@@ -663,6 +742,7 @@ const help = [
   '/caffeine auto 100k    turn on by itself once the context passes 100k tokens (off: never)',
   '/caffeine cost         what the pokes cost against one cache rewrite',
   '/caffeine every 10m    poke this long after the last request (alone: back to auto)',
+  '/caffeine fork on|off  poke by a fork that leaves the conversation alone (default), or by a turn of its own',
   '/caffeine ttl 1h|5m    pin the cache TTL (auto: back to detecting it)',
   '/caffeine forever      on with no end this time, once confirmed (also: idle off); off restores the idle stop',
   '/caffeine idle 8h      turn off after this long without a turn of your own',
@@ -719,6 +799,9 @@ export const register: Register = (on) => {
     poke: 'none',
     pokeTurnId: '',
     sentAt: 0,
+    forkAgainAt: 0,
+    isForking: true,
+    tools: '',
     pokes: 0,
     spent: 0,
     lastPoke: null,
@@ -842,6 +925,7 @@ export const register: Register = (on) => {
     const at = await $.clock.now()
     const gap = c.lastAt ? at - c.lastAt : 0
     const believed = ttlOf(c)
+    const tools = await toolPrint($)
     // a first request (lastAt is 0 after a compaction or /clear) or another model
     // writes the cache whatever the TTL
     const isExempt = c.lastAt === 0 || c.isRestored || (c.model !== '' && c.model !== e.model)
@@ -861,6 +945,7 @@ export const register: Register = (on) => {
       void keep($, c)
       return result
     }
+    c.tools = tools
     const after = await $.session.usage().catch(() => null)
     const learned = learnedTtl(c)
     c.reportedTtl = ttlOfReport(after?.promptCache?.ttl) ?? c.reportedTtl
@@ -914,26 +999,11 @@ export const register: Register = (on) => {
       if (e.reason === 'error') await noteFailure($, c, isPoke)
       if (isPoke) {
         c.poke = 'none'
-        c.pokes += 1
-        if (e.usage) {
-          c.lastPoke = e.usage
-          c.spent += equivalents(e.usage, e.usage.model || c.model, ttlOf(c))
-        }
         const isExempt = c.isPokeExempt
         c.isPokeExempt = false
         // a poke that had to write the cache anyway says nothing about the pokes before it
-        if (e.usage && !isExempt && pokeWasCold(e.usage)) {
-          c.lastWarm = false
-          // a poke inside the TTL found it cold: not 1h, unless the poke's own cost says so
-          if (!c.isPriced) c.measuredTtl = null
-          await switchOn($, c, false)
-          tell(
-            $,
-            `turned off: its poke found the cache cold (rewrote ${sized(e.usage.cache_creation_input_tokens)} tokens), so pokes were not keeping it warm. /caffeine status may say why; turn it on again to retry.`,
-          )
-        } else if (e.usage && !isExempt) {
-          c.lastWarm = true
-        }
+        if (e.usage) await pokeDone($, c, e.usage, e.usage.model || c.model, isExempt)
+        else c.pokes += 1
       }
       await keep($, c)
       await refresh($, c)
@@ -1088,6 +1158,16 @@ export const register: Register = (on) => {
         await $.store.set('idle', ms)
         return { text: `Caffeine turns itself off after ${span(ms)} without a turn of your own.` }
       }
+      case 'fork': {
+        const v = value.toLowerCase()
+        c.isForking = v === 'on' ? true : v === 'off' ? false : !c.isForking
+        await $.store.set('fork', c.isForking)
+        return {
+          text: c.isForking
+            ? 'Pokes go as forks of the last request, outside the conversation; a turn of their own after a restart or a tool change, and while nothing can be forked.'
+            : 'Pokes go as turns of their own in the conversation, but while a turn waits on you (a question, a permission ask), which only a fork can poke.',
+        }
+      }
       case 'band': {
         const v = value.toLowerCase()
         c.isBanded = v === 'on' ? true : v === 'off' ? false : !c.isBanded
@@ -1110,7 +1190,7 @@ export const register: Register = (on) => {
           `Pauses at: ${describeLines(c.lines)}`,
           c.lastWarm === null ? '' : `The last poke found the cache ${c.lastWarm ? 'warm' : 'cold'}.`,
           c.coldAt ? `The cache last went cold before ${clock(c.coldAt, now)}, after ${span(c.coldGap)} idle.` : '',
-          `The poke says: ${c.message}`,
+          `The poke says: ${c.message} · pokes by ${c.isForking ? 'fork' : 'turn'}`,
           c.armed
             ? `Wake: Claude continues at ${clock(c.armed.at, now)} (in ${span(c.armed.at - now)}), told: ${await wakeText($, c.armed)}.`
             : 'Wake: none booked.',
