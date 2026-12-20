@@ -13,7 +13,7 @@ This is a fork of [lperezmo/cache-caffeine](https://github.com/lperezmo/cache-ca
 - **No pokes into a full window, and none right after a failed one.** A poke at 100% can only fail, so caffeine waits for the reset, whatever pause lines you set. A poke that fails pauses the pokes until the reset when a window is near its limit, otherwise for 10 minutes. Claude Code can keep caffeine's limit-hit hook from running, so caffeine also reads the failure from the turn itself.
 - **A changed prompt is not a cold cache.** When Claude Code puts a cache miss down to a changed prompt (a compaction, new tools, another model), the poke that wrote it again does not turn caffeine off.
 - **You set the pause lines.** `/caffeine pause 5h 97 week 99` sets the lines, `5h off` or `pause off` turns them off, and `pause default` goes back to 90% / 95%. The lines are kept between sessions.
-- **It works with [usage-bars](https://github.com/VoronFX/claude-vscode-usage-bars).** When usage-bars is installed, caffeine also reads its shared reading of the plan, which covers every open session and is polled while all of them are idle. Another session that pushes the plan over a line pauses this one too. In turn, caffeine publishes what it is doing (`view`: status, next poke, the last poke and whether it was a fork, how long the cache stays warm, pause, end time, wake), so usage-bars' `caffeine` section can show it in VS Code, where caffeine draws no row of its own, and its cache bar counts the fork pokes that Claude Code's own cache estimate (and its "cache likely expired" warning in the prompt) does not see.
+- **It works with [usage-bars](https://github.com/VoronFX/usage-bars).** When usage-bars is installed, caffeine also reads its shared reading of the plan, which covers every open session and is polled while all of them are idle. Another session that pushes the plan over a line pauses this one too. In turn, caffeine publishes what it is doing (`view`: status, next poke, the last poke and whether it was a fork, how long the cache stays warm, pause, end time, wake), so usage-bars' `caffeine` section can show it in VS Code, where caffeine draws no row of its own, and its cache bar counts the fork pokes that Claude Code's own cache estimate (and its "cache likely expired" warning in the prompt) does not see.
 
 Claude Code caches the conversation for 1 hour on a Claude subscription, 5 minutes on an API key. Come back after it expires and the next turn writes the whole context to the cache again. With caffeine on, a short poke goes out before the cache expires, so your next turn reads it instead.
 
@@ -110,6 +110,15 @@ The row above the prompt has the switch (`t`), the message editor (`e`), and how
 - **Programs it starts:** none. It does not keep the computer awake: wakes and pokes need it on and the session open, so set your power settings to stay awake if you rely on them.
 - **Hooks that see other events:** `prompt.submit` only clears the "limit hit" flag when you send a prompt, and changes nothing. `classic.StopFailure` only notices a reply that failed on the usage limit, to offer the wake. `turn.step` reads each request's usage and the session's tool list (names and descriptions, to tell when a fork would send old tools), and leaves the request as it is. `turn.complete` only notices a turn that ended on an error, to pause the pokes. `session.compact` and `session.end` only note a compaction or `/clear`, to hold the pokes.
 - The session has to be open for pokes and wakes to go out. Its on/off state, the cache TTL it has learned and a booked wake are kept in caffeine's own storage under the session id, so a restart or `claude --resume` picks them back up. Entries untouched for a week are dropped.
+
+## For other mods
+
+Caffeine publishes what it is doing in Claude Code's session state as `cache-caffeine.view` (`View` in [types/index.d.ts](plugins/cache-caffeine/types/index.d.ts)). Any mod can read it with `$.state.get`, as usage-bars does. Read it without a `dependencies` entry, so your mod still loads without caffeine, and check its shape. It follows these rules:
+
+- Fields are only added. Ignore the ones you don't know.
+- A breaking change moves the value to a new key, so a reader that finds nothing falls back as it would without caffeine.
+
+`brew` is caffeine's own state and may change in any release.
 
 ## License
 

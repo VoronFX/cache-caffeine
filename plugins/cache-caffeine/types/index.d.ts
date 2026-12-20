@@ -21,7 +21,8 @@ export type Brew = {
 // poke (`paused` says which, with `resumesAt` when it ends, 0 when unknown);
 // `cold` once the cache has expired. `warmUntil` counts fork pokes, which
 // Claude Code's own cache estimate does not see; `pokedAt` is the last poke
-// that got its answer, `pokedBy` `fork` or `turn` ('' before one).
+// that got its answer, `pokedBy` `fork` or `turn` ('' before one). Public:
+// fields are only added, and a breaking change moves it to a new key.
 export type View = {
   status: 'off' | 'waiting' | 'warm' | 'poke' | 'paused' | 'cold'
   until: number
