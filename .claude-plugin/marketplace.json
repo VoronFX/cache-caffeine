@@ -5,9 +5,7 @@
     "name": "Ihor Voronin",
     "url": "https://github.com/VoronFX"
   },
-  "metadata": {
-    "description": "cache-caffeine (VoronFX fork): a Claude Code mod that keeps the prompt cache warm while you step away, and wakes Claude when the usage limit resets."
-  },
+  "description": "cache-caffeine (VoronFX fork): a Claude Code mod that keeps the prompt cache warm while you step away, and wakes Claude when the usage limit resets.",
   "plugins": [
     {
       "name": "cache-caffeine",
