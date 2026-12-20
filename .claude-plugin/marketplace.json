@@ -2,7 +2,7 @@
   "$schema": "https://json.schemastore.org/claude-code-marketplace.json",
   "name": "voronfx-caffeine",
   "owner": {
-    "name": "Igor Voronin",
+    "name": "Ihor Voronin",
     "url": "https://github.com/VoronFX"
   },
   "metadata": {
