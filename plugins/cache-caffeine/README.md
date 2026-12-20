@@ -37,20 +37,20 @@ Remove any other copy first, so that two copies don't both poke. Each install ke
 ```
 /plugin uninstall cache-caffeine@anthropic-plugin-directory
 /plugin uninstall cache-caffeine@cache-caffeine
+/plugin uninstall cache-caffeine@voronfx-caffeine
 ```
 
-Then, in Claude Code:
+Then, in Claude Code, install it from [VoronFX/claude-plugins](https://github.com/VoronFX/claude-plugins), the marketplace that lists this fork with VoronFX's other plugins:
 
 ```
-/plugin marketplace add VoronFX/cache-caffeine
-/plugin install cache-caffeine@voronfx-caffeine
+/plugin install cache-caffeine --marketplace VoronFX/claude-plugins
 ```
 
 Or from a terminal:
 
 ```
-claude plugin marketplace add VoronFX/cache-caffeine
-claude plugin install cache-caffeine@voronfx-caffeine
+claude plugin marketplace add VoronFX/claude-plugins
+claude plugin install cache-caffeine@voronfx
 ```
 
 Then restart Claude Code (or `/reload-plugins`) and type `/caffeine`. Needs Claude Code 2.1.287 or newer (mods on by default).
@@ -58,8 +58,8 @@ Then restart Claude Code (or `/reload-plugins`) and type `/caffeine`. Needs Clau
 To update later:
 
 ```
-/plugin marketplace update voronfx-caffeine
-/plugin update cache-caffeine@voronfx-caffeine
+/plugin marketplace update voronfx
+/plugin update cache-caffeine@voronfx
 ```
 
 ## Use
